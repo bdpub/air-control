@@ -1,4 +1,4 @@
-"""entries.py: decisions become short, factual log entries the dashboard card can read."""
+"""entries.py: decisions become short log entries of codes and numbers (the dashboard card words them)."""
 
 from __future__ import annotations
 
@@ -17,32 +17,42 @@ from custom_components.air_control.model import Decision, Reason, Speed
     [
         (Reason("raise", 105, DEFAULT.turbo), "PM2.5 105 µg/m³ ≥ 37.5"),
         (Reason("step_down", 8.04, DEFAULT.auto), "PM2.5 8 µg/m³ < 10"),
-        (Reason("step_down", 12, DEFAULT.medium), "PM2.5 12 µg/m³ < 15"),
         (Reason("night_cap", 30, DEFAULT.high), "night: bedrooms quiet"),
         (Reason("sensor_offline"), "room sensor offline"),
-        (Reason("fan_off"), "was switched off; purifiers are kept on"),
-        (Reason("alert", 20), "PM2.5 alert active (1-hour mean)"),
     ],
 )
-def test_why_is_facts_only(reason, text):
+def test_sensor_attribute_sentence(reason, text):
     assert why(reason) == text
 
 
-def test_plan_entry_format_matches_the_card():
-    e = json.loads(plan_entry(Decision(Speed.TURBO, Reason("raise", 105, DEFAULT.turbo)), 1796250010))
-    assert e == {"t": "plan", "req": "Turbo", "why": "PM2.5 105 µg/m³ ≥ 37.5", "by": "Air control (shadow)", "at": 1796250010}
+@pytest.mark.parametrize(
+    "decision, data",
+    [
+        (Decision(Speed.TURBO, Reason("raise", 105, DEFAULT.turbo)), {"req": "turbo", "pm": 105, "op": "ge", "lim": 37.5, "ref": "WHO-IT3"}),
+        (Decision(Speed.HIGH, Reason("raise", 26.04, DEFAULT.high)), {"req": "high", "pm": 26.0, "op": "ge", "lim": 25, "ref": "EU"}),
+        (Decision(Speed.MEDIUM, Reason("raise", 16, DEFAULT.medium)), {"req": "medium", "pm": 16, "op": "ge", "lim": 15, "ref": "WHO"}),
+        (Decision(Speed.AUTO, Reason("step_down", 8.04, DEFAULT.auto)), {"req": "auto", "pm": 8.0, "op": "lt", "lim": 10}),
+        (Decision(Speed.MEDIUM, Reason("night_cap", 30, DEFAULT.high)), {"req": "medium", "why": "night_cap", "pm": 30}),
+        (Decision(Speed.AUTO, Reason("sensor_offline")), {"req": "auto", "why": "sensor_offline"}),
+        (Decision(Speed.AUTO, Reason("fan_off"), turn_on=True), {"req": "auto", "on": 1, "why": "fan_off"}),
+    ],
+)
+def test_plan_entries_are_data(decision, data):
+    e = json.loads(plan_entry(decision, 1796250010))
+    assert e == {"t": "plan", **data, "by": "air_control", "mode": "shadow", "at": 1796250010}
 
 
-def test_turn_on_is_part_of_the_request():
-    e = json.loads(plan_entry(Decision(Speed.AUTO, Reason("fan_off"), turn_on=True), 1))
-    assert e["req"] == "Auto (turn on)"
-
-
-def test_alert_entries():
-    n = json.loads(alert_plan_entry(Notify("Very high", "critical", everyone=True), 123.4, 1))
-    assert n["req"] == "Notify: Very high (critical, everyone)" and n["why"] == "PM2.5 1-hour mean 123 µg/m³"
+def test_alert_entries_are_data():
+    n = json.loads(alert_plan_entry(Notify("Very high", "critical", everyone=True), 123.44, 1))
+    assert n == {"t": "plan", "req": "notify", "tier": "Very high", "lvl": "critical", "all": 1, "pm": 123.4, "avg": "1h", "by": "air_control", "mode": "shadow", "at": 1}
     c = json.loads(alert_plan_entry(Clear(), None, 1))
-    assert c["req"] == "Clear alert" and c["why"] == "back to normal"
+    assert c == {"t": "plan", "req": "clear", "why": "normal", "by": "air_control", "mode": "shadow", "at": 1}
+
+
+def test_no_sentences_in_entries():
+    for r in [Reason("raise", 105, DEFAULT.turbo), Reason("night_cap", 30), Reason("alert", 20)]:
+        e = json.loads(plan_entry(Decision(Speed.TURBO, r), 1))
+        assert all(" " not in str(v) for k, v in e.items() if k not in ("tier",))
 
 
 def test_every_entry_fits_the_helper():
@@ -50,5 +60,5 @@ def test_every_entry_fits_the_helper():
     for r in reasons:
         for s in Speed:
             for on in (False, True):
-                assert len(plan_entry(Decision(s, r, turn_on=on), 1796250010, by="Air control (shadow)")) <= MAX_LEN
+                assert len(plan_entry(Decision(s, r, turn_on=on), 1796250010)) <= MAX_LEN
     assert len(alert_plan_entry(Notify("Very high", "time-sensitive", everyone=True), 99999.9, 1796250010)) <= MAX_LEN

@@ -29,7 +29,7 @@ but **never sends a command**: the existing automations stay in charge. Active m
 | `rules.py` | `decide(snapshot, state, cfg)`: what speed a room's purifier should run at |
 | `alerts.py` | `evaluate(value, now, state, tiers)`: whether and how to notify; PM2.5 and CO₂ tiers |
 | `stats.py` | time-weighted mean (the 1-hour PM2.5 mean for alerts) |
-| `entries.py` | decisions → append-only log entries (`{"t":"plan",…}`, ≤ 255 characters) |
+| `entries.py` | decisions → append-only log entries of codes and numbers (`{"t":"plan","req":"turbo","pm":105,…}`, ≤ 255 characters; the dashboard card words them) |
 | `coordinator.py` | the only module with timing and I/O: observe, call `rules`/`alerts`, record (shadow) |
 | `sensor.py`, `config_flow.py` | the plan sensors; set-up in the UI |
 

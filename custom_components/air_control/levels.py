@@ -17,22 +17,23 @@ class Level:
     value: float
     unit: str
     source: str
+    ref: str = ""  # short source code stored in log entries (the dashboard card words it): WHO, EU, WHO-IT3, AQHI+
 
 
 # --- purifier speed ladder (PM2.5, µg/m³, 1-minute readings) ---
-PM25_MEDIUM = Level(15, "µg/m³", "WHO 2021 air quality guideline, 24-hour")
-PM25_HIGH = Level(25, "µg/m³", "EU Directive 2024/2881 daily limit (= WHO interim target 4)")
-PM25_TURBO = Level(37.5, "µg/m³", "WHO 2021 interim target 3, 24-hour")
+PM25_MEDIUM = Level(15, "µg/m³", "WHO 2021 air quality guideline, 24-hour", "WHO")
+PM25_HIGH = Level(25, "µg/m³", "EU Directive 2024/2881 daily limit (= WHO interim target 4)", "EU")
+PM25_TURBO = Level(37.5, "µg/m³", "WHO 2021 interim target 3, 24-hour", "WHO-IT3")
 PM25_AUTO = Level(10, "µg/m³", "release point: hysteresis below the Medium band")
 
 # --- push alerts (PM2.5 rolling 1-hour mean; Canada AQHI+ = ceil(PM2.5 / 10)) ---
-PM25_ALERT_HIGH = Level(60, "µg/m³ (1-hour mean)", "Canada AQHI+ 7-10 'high risk'")
-PM25_ALERT_VERY_HIGH = Level(100, "µg/m³ (1-hour mean)", "Canada AQHI+ 10+ 'very high risk'")
+PM25_ALERT_HIGH = Level(60, "µg/m³ (1-hour mean)", "Canada AQHI+ 7-10 'high risk'", "AQHI+")
+PM25_ALERT_VERY_HIGH = Level(100, "µg/m³ (1-hour mean)", "Canada AQHI+ 10+ 'very high risk'", "AQHI+")
 
 # --- CO2 alerts (ppm) ---
-CO2_UNHEALTHY = Level(2000, "ppm", "UBA indoor guide value: hygienically unacceptable")
-CO2_DANGER = Level(5000, "ppm", "WorkSafeBC 8-hour exposure limit")
-CO2_EMERGENCY = Level(15000, "ppm", "WorkSafeBC 15-minute exposure limit")
+CO2_UNHEALTHY = Level(2000, "ppm", "UBA indoor guide value: hygienically unacceptable", "UBA")
+CO2_DANGER = Level(5000, "ppm", "WorkSafeBC 8-hour exposure limit", "WorkSafeBC")
+CO2_EMERGENCY = Level(15000, "ppm", "WorkSafeBC 15-minute exposure limit", "WorkSafeBC")
 
 
 @dataclass(frozen=True)
