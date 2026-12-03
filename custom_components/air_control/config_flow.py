@@ -1,4 +1,5 @@
-"""Set-up in the UI: pick the purifiers, then confirm each room's PM2.5 sensor and activity-log helper."""
+"""Set-up in the UI: pick the purifiers, then confirm each room's PM2.5 sensor and activity-log helper.
+Configure (options): per-room rules, or add a purifier later (same room questions; learned state is kept)."""
 
 from __future__ import annotations
 
@@ -7,8 +8,8 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
-from homeassistant.helpers import device_registry as dr, entity_registry as er
-from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig, TextSelector
+from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
+from homeassistant.helpers.selector import BooleanSelector, EntitySelector, EntitySelectorConfig, TextSelector
 
 from . import DOMAIN
 
@@ -21,6 +22,29 @@ def _area(hass, entity_id: str) -> str | None:
         return ent.area_id
     dev = dr.async_get(hass).async_get(ent.device_id) if ent.device_id else None
     return dev.area_id if dev else None
+
+
+def _suggest_name(hass, fan: str) -> str:
+    """The purifier's area name ("Kitchen"), else its friendly name."""
+    area = _area(hass, fan)
+    a = ar.async_get(hass).async_get_area(area) if area else None
+    if a:
+        return a.name
+    st = hass.states.get(fan)
+    return (st.attributes.get("friendly_name") if st else None) or fan
+
+
+def _room_schema(hass, fan: str) -> vol.Schema:
+    pm = _suggest_pm25(hass, fan)
+    return vol.Schema(
+        {
+            vol.Required("name", default=_suggest_name(hass, fan)): TextSelector(),
+            (vol.Required("pm25", default=pm) if pm else vol.Required("pm25")): EntitySelector(
+                EntitySelectorConfig(domain="sensor", device_class="pm25")
+            ),
+            vol.Optional("log"): EntitySelector(EntitySelectorConfig(domain="input_text")),
+        }
+    )
 
 
 def _suggest_pm25(hass, fan: str) -> str | None:
@@ -84,30 +108,28 @@ class AirControlConfigFlow(ConfigFlow, domain=DOMAIN):
                 return await self.async_step_room()
             return self.async_create_entry(title="Air control", data={**self._data, "rooms": self._rooms})
 
-        st = self.hass.states.get(fan)
-        name = (st.attributes.get("friendly_name") if st else None) or fan
-        pm = _suggest_pm25(self.hass, fan)
-        schema = vol.Schema(
-            {
-                vol.Required("name", default=name): TextSelector(),
-                (vol.Required("pm25", default=pm) if pm else vol.Required("pm25")): EntitySelector(
-                    EntitySelectorConfig(domain="sensor", device_class="pm25")
-                ),
-                vol.Optional("log"): EntitySelector(EntitySelectorConfig(domain="input_text")),
-            }
+        return self.async_show_form(
+            step_id="room", data_schema=_room_schema(self.hass, fan), description_placeholders={"purifier": _suggest_name(self.hass, fan)}
         )
-        return self.async_show_form(step_id="room", data_schema=schema, description_placeholders={"purifier": name})
 
 
 class AirControlOptionsFlow(OptionsFlow):
-    """Per-room rule: which rooms use "VOC burst" (Medium, at most 45 min), and which may also start it in daylight."""
+    """Configure: the per-room rules, or add a purifier (its room joins with the same questions as at set-up)."""
+
+    def __init__(self) -> None:
+        self._fan: str = ""
+        self._bedroom: bool = False
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return self.async_show_menu(step_id="init", menu_options=["rules", "add_purifier"])
+
+    async def async_step_rules(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Which rooms use "VOC burst" (Medium, at most 45 min), and which may also start it in daylight."""
         rooms = self.config_entry.data.get("rooms", [])
         fans = [r["fan"] for r in rooms]
         if user_input is not None:
             pick = lambda k: [f for f in user_input.get(k, []) if f in fans]  # noqa: E731
-            return self.async_create_entry(data={"voc_rooms": pick("voc_rooms"), "voc_day_rooms": pick("voc_day_rooms")})
+            return self.async_create_entry(data={**self.config_entry.options, "voc_rooms": pick("voc_rooms"), "voc_day_rooms": pick("voc_day_rooms")})
         opts = self.config_entry.options
         voc = opts.get("voc_rooms", fans)
         sel = EntitySelector(EntitySelectorConfig(domain="fan", multiple=True, include_entities=fans))
@@ -118,4 +140,34 @@ class AirControlOptionsFlow(OptionsFlow):
                 vol.Optional("voc_day_rooms", default=day): sel,
             }
         )
-        return self.async_show_form(step_id="init", data_schema=schema)
+        return self.async_show_form(step_id="rules", data_schema=schema)
+
+    async def async_step_add_purifier(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        have = [r["fan"] for r in self.config_entry.data.get("rooms", [])]  # not offered (the selector excludes them)
+        if user_input is not None:
+            self._fan, self._bedroom = user_input["purifier"], bool(user_input.get("bedroom", False))
+            return await self.async_step_add_room()
+        schema = vol.Schema(
+            {
+                vol.Required("purifier"): EntitySelector(EntitySelectorConfig(domain="fan", exclude_entities=have)),
+                vol.Optional("bedroom", default=False): BooleanSelector(),
+            }
+        )
+        return self.async_show_form(step_id="add_purifier", data_schema=schema)
+
+    async def async_step_add_room(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        entry, fan = self.config_entry, self._fan
+        if user_input is not None:
+            room = {"name": user_input["name"], "fan": fan, "pm25": user_input["pm25"], "log": user_input.get("log"), "bedroom": self._bedroom}
+            data = {**entry.data, "rooms": [*entry.data.get("rooms", []), room]}
+            if self._bedroom:
+                data["bedrooms"] = [*entry.data.get("bedrooms", []), fan]
+            opts = dict(entry.options)
+            if "voc_rooms" in opts:  # rooms use VOC burst by default, as at set-up; untick it under per-room rules
+                opts["voc_rooms"] = [*opts["voc_rooms"], fan]
+            # one update (data and options together), so Air control reloads once with the new room
+            self.hass.config_entries.async_update_entry(entry, data=data, options=opts)
+            return self.async_create_entry(data=opts)
+        return self.async_show_form(
+            step_id="add_room", data_schema=_room_schema(self.hass, fan), description_placeholders={"purifier": _suggest_name(self.hass, fan)}
+        )

@@ -27,11 +27,35 @@
   "options": {
     "step": {
       "init": {
+        "title": "Air control",
+        "menu_options": {
+          "rules": "Per-room rules (VOC burst)",
+          "add_purifier": "Add a purifier"
+        }
+      },
+      "rules": {
         "title": "Air control: per-room rules",
         "description": "VOC burst: when the purifier's room is dark (Winix Auto would stay at its sleep airflow) and VOC rises sharply above the room's own last hour (150+ and 80+ above it; bedrooms at night 200+ and 120+), run Medium until it fades, at most 45 min, then suggest airing the room. Tick rooms below to let it start in daylight too.",
         "data": {
           "voc_rooms": "Purifiers that use \"VOC burst\"",
           "voc_day_rooms": "Purifiers whose VOC burst may also start in daylight (otherwise only in the dark)"
+        }
+      },
+      "add_purifier": {
+        "title": "Add a purifier",
+        "description": "Add a purifier that isn't in Air control yet. The other rooms keep everything they've learned.",
+        "data": {
+          "purifier": "Purifier",
+          "bedroom": "It's in a bedroom (quiet at night)"
+        }
+      },
+      "add_room": {
+        "title": "Room for {purifier}",
+        "description": "The PM2.5 sensor drives the plan; a room without its own monitor can use a nearby room's (its VOC and CO₂ readings come from the same monitor). Plans are appended to the activity log helper, if you pick one.",
+        "data": {
+          "name": "Room name",
+          "pm25": "PM2.5 sensor for this room",
+          "log": "Activity log helper (input_text, optional)"
         }
       }
     }

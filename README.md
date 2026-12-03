@@ -78,8 +78,10 @@ cost noise and carbon. PM2.5 still wins when it asks for more; a PM2.5 alert ove
 | V4 | not cleared after 45 min | Auto; advice `air_room` (or `range_hood` with PM2.5 ≥ 15, `keep_closed` with outdoor PM2.5 ≥ 15); no new burst for 60 min (`voc_vent`) |
 | V6 | CO₂ ≥ 1000 ppm for 10 min with VOC ≥ 150 | advice only (`air_room` / `keep_closed`) |
 
-Per-room settings: Settings → Air control → **Configure**: which rooms use it (default: all) and which may also start
-it in daylight (default: none). The plan sensor shows `floor` ("medium" while the rule holds the room, including the
+Per-room settings: Settings → Air control → **Configure** → **Per-room rules**: which rooms use it (default: all)
+and which may also start it in daylight (default: none). **Configure → Add a purifier** adds a room later, with the
+same questions as set-up; the other rooms keep what they've learned. A room without its own monitor can use a nearby
+room's PM2.5 sensor (its VOC and CO₂ then come from that monitor; the dark check uses the room's own purifier). The plan sensor shows `floor` ("medium" while the rule holds the room, including the
 hold before stepping down), `floor_reason`, `floor_end`, `voc_base`, `voc_warming`, `advice`, so automations can act
 on `floor` without knowing room names. v0.3–v0.5 also had a "smell in a dark room" rule on Winix's own (cloud) odor
 sensor; v0.6 removed it: one rule, on local readings.
