@@ -281,9 +281,9 @@ class AirControl:
         decision, room.state = decide(snap, room.state, self.cfg)
         if decision is not None:
             self._record(room, decision, now)
-            # the VOC rule is carried out by the purifier automation, which logs the command: a plan row would repeat it
-            if not decision.reason.code.startswith("voc"):
-                await self._log(room, plan_entry(decision, int(now.timestamp())), key=f"{decision.target}:{decision.reason.code}", now=now)
+            # the decision is its own fact (who decided and why), even when an automation carries it out; the card folds
+            # it into the command's event row and shows it in the event's details
+            await self._log(room, plan_entry(decision, int(now.timestamp())), key=f"{decision.target}:{decision.reason.code}", now=now)
         self._store.async_delay_save(self._data, 10)
         self._notify()  # every evaluation: the plan sensors show the current floor, baseline, warm-up and advice
 
