@@ -52,4 +52,10 @@ class PlanSensor(SensorEntity):
             "source": r.reason.limit.source if r.reason and r.reason.limit else None,
             "decided_at": r.decided_at.isoformat() if r.decided_at else None,
             "alert": PM25_TIERS[level - 1].name if level else None,
+            # what it watches (set in the integration's set-up)
+            "purifier": r.conf.fan,
+            "pm25_sensor": r.conf.pm25,
+            "bedroom": r.conf.bedroom,
+            "activity_log": r.conf.log,
+            "outdoor_pm25": self._coord.outdoor,
         }
