@@ -29,6 +29,9 @@ class RoomObs:
     fan_on: bool = True
     fan_off_age_s: float = 0  # how long it has been off (when fan_on is False)
     fan_speed: Speed | None = None  # what the purifier reports (AUTO when in its own Auto mode)
+    voc: float | None = None  # VOC index in the room (AirGradient), None if unknown
+    odor: int | None = None  # the purifier's own odor sensor: 1 Good, 2 Fair, 3 Poor; None if unknown
+    brightness: float | None = None  # the purifier's light sensor; None if unknown
 
 
 @dataclass(frozen=True)
@@ -50,8 +53,10 @@ class RoomState:
     below_since: datetime | None = None  # the reading has been below the current speed's exit since
     last_cmd_at: datetime | None = None
     fresh: bool = True  # no history yet (first run, or after a restart with stale state)
+    odor: bool = False  # the smell-in-a-dark-room floor is active (hysteresis: on at voc_enter, off below voc_exit)
+    entered_for: str = ""  # why the current speed was chosen ("odor" lets the step-down say the smell cleared)
 
-    def at(self, speed: Speed, now: datetime, commanded: bool = True) -> RoomState:
+    def at(self, speed: Speed, now: datetime, commanded: bool = True, why: str = "") -> RoomState:
         return replace(
             self,
             speed=speed,
@@ -60,6 +65,7 @@ class RoomState:
             below_since=None,
             last_cmd_at=now if commanded else self.last_cmd_at,
             fresh=False,
+            entered_for=why,
         )
 
 

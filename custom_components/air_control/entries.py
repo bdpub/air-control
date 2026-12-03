@@ -5,7 +5,8 @@ The dashboard card (home-glass-card) words every entry; nothing here is a senten
   {"t":"plan","req":"medium","why":"night_cap","pm":30,"by":"air_control","mode":"shadow","at":…}
   {"t":"plan","req":"notify","tier":"Very high","lvl":"critical","all":1,"pm":123.4,"avg":"1h",…}
 req: auto | medium | high | turbo | notify | clear ("on":1 = turn the purifier on too); a reason is a reading
-(pm, op ge|lt, lim, ref) or a code (why: night_cap | sensor_offline | fan_off | alert | normal).
+(pm, op ge|lt, lim, ref) or a code (why: night_cap | sensor_offline | fan_off | alert | normal | odor | odor_clear,
+the last two with the room's VOC index as "voc").
 An input_text holds at most 255 characters, so every entry is checked against that limit.
 
 `why()` below is the one human sentence, for the plan sensor's attribute in Home Assistant (not for the log).
@@ -28,6 +29,8 @@ _WHY = {
     "sensor_offline": "room sensor offline",
     "fan_off": "was switched off; purifiers are kept on",
     "alert": "PM2.5 alert active (1-hour mean)",
+    "odor": "smell in a dark room",
+    "odor_clear": "smell cleared",
 }
 
 
@@ -52,6 +55,10 @@ def reason_data(reason: Reason) -> dict:
             out["ref"] = reason.limit.ref
         return out
     out["why"] = reason.code
+    if reason.code in ("odor", "odor_clear"):  # the value is the VOC index, not PM2.5
+        if reason.value is not None:
+            out["voc"] = round(reason.value)
+        return out
     if reason.value is not None:
         out["pm"] = round(reason.value, 1)
     return out

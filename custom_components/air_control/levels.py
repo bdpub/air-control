@@ -35,6 +35,11 @@ CO2_UNHEALTHY = Level(2000, "ppm", "UBA indoor guide value: hygienically unaccep
 CO2_DANGER = Level(5000, "ppm", "WorkSafeBC 8-hour exposure limit", "WorkSafeBC")
 CO2_EMERGENCY = Level(15000, "ppm", "WorkSafeBC 15-minute exposure limit", "WorkSafeBC")
 
+# --- smell in a dark room (Winix Auto drops to its sleep airflow in the dark, whatever its odor sensor says) ---
+# Sensirion VOC index is relative: 100 = the sensor's 24 h average; Sensirion's purifier example starts cleaning at 150.
+VOC_ENTER = Level(150, "VOC index", "Sensirion VOC index: purifier example 'start cleaning' (relative to the 24 h average)", "VOC")
+VOC_EXIT = Level(120, "VOC index", "release point: hysteresis below the enter level", "")
+
 
 @dataclass(frozen=True)
 class Config:
@@ -58,6 +63,11 @@ class Config:
     sensor_stale_s: float = 10 * 60
     # bedrooms are quiet at night: High is capped to Medium (Turbo stays allowed for spikes)
     night: tuple[time, time] = (time(22, 0), time(7, 0))
+    # smell in a dark room (not bedrooms): Medium while VOC >= voc_enter or Winix odor >= Fair, until VOC < voc_exit
+    # and Winix odor is Good. "Dark" = the purifier's own light sensor at or below dark_max (lit ~25-30, dark 1-3).
+    voc_enter: Level = VOC_ENTER
+    voc_exit: Level = VOC_EXIT
+    dark_max: float = 10
     # an observed speed that differs from ours is a person's choice only after our command had time to land
     command_settle_s: float = 120
     # a purifier switched off is turned back on after this long

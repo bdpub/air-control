@@ -45,6 +45,10 @@ class RoomConf:
     pm25: str
     log: str | None = None
     bedroom: bool = False
+    # smell-in-a-dark-room inputs; when not set, found by naming convention (see _related)
+    voc: str | None = None
+    odor: str | None = None
+    light: str | None = None
 
 
 @dataclass
@@ -67,6 +71,16 @@ def _float(st: State | None) -> float | None:
         return float(st.state)
     except ValueError:
         return None
+
+
+def _fresh(st: State | None, now: datetime, max_age_s: float) -> float | None:
+    """A numeric reading, or None when unknown or older than max_age_s."""
+    v = _float(st)
+    return v if v is not None and _age(st, now) <= max_age_s else None
+
+
+def _int(v: float | None) -> int | None:
+    return int(v) if v is not None else None
 
 
 def _age(st: State | None, now: datetime) -> float:
@@ -97,6 +111,26 @@ def _dec_state(cls, d: dict[str, Any]):
             v = Speed(v)
         out[f.name] = v
     return cls(**out)
+
+
+def _related(hass: HomeAssistant, conf: RoomConf) -> RoomConf:
+    """Fill in the VOC, odor and light sensors from naming conventions when set-up didn't name them:
+    sensor.airgradient_<room>_pm2_5 -> ..._voc_index; fan.winix_<room> -> sensor.winix_<room>_air_quality /
+    _ambient_brightness. Only entities that exist are used."""
+    def pick(current: str | None, guess: str) -> str | None:
+        if current:
+            return current
+        return guess if hass.states.get(guess) is not None else None
+
+    base = conf.fan.split(".", 1)[1]
+    return RoomConf(
+        **{
+            **conf.__dict__,
+            "voc": pick(conf.voc, conf.pm25.replace("_pm2_5", "_voc_index")),
+            "odor": pick(conf.odor, f"sensor.{base}_air_quality"),
+            "light": pick(conf.light, f"sensor.{base}_ambient_brightness"),
+        }
+    )
 
 
 class AirControl:
@@ -146,7 +180,10 @@ class AirControl:
     def start(self) -> None:
         @callback
         def _go(_hass: HomeAssistant | None = None) -> None:
-            watched = [e for r in self.rooms.values() for e in (r.conf.pm25, r.conf.fan)] + ([self.outdoor] if self.outdoor else [])
+            for r in self.rooms.values():
+                r.conf = _related(self.hass, r.conf)
+            watched = [e for r in self.rooms.values() for e in (r.conf.pm25, r.conf.fan, r.conf.voc, r.conf.odor, r.conf.light) if e]
+            watched += [self.outdoor] if self.outdoor else []
             self._unsubs.append(async_track_state_change_event(self.hass, watched, self._on_change))
             self._unsubs.append(async_track_time_interval(self.hass, self._on_tick, timedelta(seconds=60)))
             self._on_tick(None)
@@ -164,7 +201,7 @@ class AirControl:
     def _on_change(self, event: Event) -> None:
         eid = event.data["entity_id"]
         for room in self.rooms.values():
-            if eid in (room.conf.pm25, room.conf.fan) or eid == self.outdoor:
+            if eid in (room.conf.pm25, room.conf.fan, room.conf.voc, room.conf.odor, room.conf.light) or eid == self.outdoor:
                 self.hass.async_create_task(self._evaluate(room))
 
     @callback
@@ -186,6 +223,9 @@ class AirControl:
             fan_on=on,
             fan_off_age_s=(now - fan.last_changed).total_seconds() if available and not on else 0,
             fan_speed=None,  # shadow: the plan evolves on its own; the real speed is set by the existing automation
+            voc=_fresh(self.hass.states.get(room.conf.voc) if room.conf.voc else None, now, self.cfg.sensor_stale_s),
+            odor=_int(_fresh(self.hass.states.get(room.conf.odor) if room.conf.odor else None, now, self.cfg.sensor_stale_s)),
+            brightness=_fresh(self.hass.states.get(room.conf.light) if room.conf.light else None, now, 3600),
         )
 
     async def _evaluate(self, room: Room) -> None:

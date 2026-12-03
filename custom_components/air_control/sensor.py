@@ -58,4 +58,8 @@ class PlanSensor(SensorEntity):
             "bedroom": r.conf.bedroom,
             "activity_log": r.conf.log,
             "outdoor_pm25": self._coord.outdoor,
+            "voc_sensor": r.conf.voc,
+            "odor_sensor": r.conf.odor,
+            "light_sensor": r.conf.light,
+            "smell_in_dark_room": r.state.odor,
         }

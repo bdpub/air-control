@@ -7,6 +7,8 @@ every 15 minutes and on start, applies the decision, and persists the state. Rul
 1. room sensor unknown or stale -> back to Winix Auto (fail toward quiet and safe)
 2. PM2.5 alert active (1-hour mean, see alerts.py) -> Turbo at once, no step-down while it lasts
 3. target band from the 1-minute reading: Medium >= 15, High >= 25, Turbo >= 37.5
+3b. smell in a dark room (not bedrooms): at least Medium while VOC >= 150 or Winix odor >= Fair, until VOC < 120
+   and odor Good (Winix Auto would sit at its sleep airflow in the dark; in a lit room it handles odor itself)
 4. bedroom at night: High capped to Medium (Turbo stays allowed for spikes)
 5. target above current for raise_after_s -> raise at once (may skip speeds)
 6. reading below the current speed's exit (Turbo 25, High 15, Medium 10) for the hold
@@ -66,6 +68,20 @@ def _gate(snap: Snapshot, cfg: Config) -> tuple[bool, Level]:
     return ((not known) or snap.outdoor_pm25 < gate.value), gate  # type: ignore[operator]
 
 
+def odor_active(snap: Snapshot, was: bool, cfg: Config = DEFAULT) -> bool:
+    """The smell-in-a-dark-room floor, with hysteresis. Needs darkness to start, not to continue (our own Medium
+    would otherwise end it); never in bedrooms."""
+    r = snap.room
+    if r.is_bedroom:
+        return False
+    smell_on = (r.voc is not None and r.voc >= cfg.voc_enter.value) or (r.odor is not None and r.odor >= 2)
+    smell_gone = (r.voc is None or r.voc < cfg.voc_exit.value) and (r.odor is None or r.odor <= 1)
+    if was:
+        return not smell_gone
+    dark = r.brightness is not None and r.brightness <= cfg.dark_max
+    return smell_on and dark
+
+
 def _secs(a: datetime | None, b: datetime) -> float:
     return (b - a).total_seconds() if a is not None else 0.0
 
@@ -102,6 +118,12 @@ def decide(snap: Snapshot, state: RoomState, cfg: Config = DEFAULT) -> tuple[Dec
 
     # 2-4. the target
     target = Speed.TURBO if snap.alert_active else _cap(band(pm, cfg), snap, cfg)
+    # 3b. smell in a dark room: at least Medium
+    odor = odor_active(snap, state.odor, cfg)
+    state = replace(state, odor=odor)
+    floor = Speed.MEDIUM if odor else Speed.AUTO
+    odor_raise = floor > target
+    target = max(target, floor)
 
     # 0b. switched off -> back on at the target (purifiers are kept on)
     if not room.fan_on:
@@ -117,16 +139,18 @@ def decide(snap: Snapshot, state: RoomState, cfg: Config = DEFAULT) -> tuple[Dec
     if target > current:
         if snap.alert_active:
             return Decision(Speed.TURBO, Reason("alert", pm)), state.at(Speed.TURBO, now)
+        why = Reason("odor", snap.room.voc, cfg.voc_enter) if odor_raise else Reason("raise", pm, entry_level(target, cfg))
+        tag = "odor" if odor_raise else ""
         if state.fresh:  # on start the reading has presumably been high already
-            return Decision(target, Reason("raise", pm, entry_level(target, cfg))), state.at(target, now)
+            return Decision(target, why), state.at(target, now, why=tag)
         rise_since = state.rise_since or now
         if _secs(rise_since, now) >= cfg.raise_after_s:
-            return Decision(target, Reason("raise", pm, entry_level(target, cfg))), state.at(target, now)
+            return Decision(target, why), state.at(target, now, why=tag)
         return None, replace(state, rise_since=rise_since, below_since=None, fresh=False)
     state = replace(state, rise_since=None, fresh=False)
 
     # 6. step down (never while an alert is active)
-    if current > Speed.AUTO and not snap.alert_active and pm < exit_level(current, cfg).value:
+    if current > floor and not snap.alert_active and pm < exit_level(current, cfg).value:
         below_since = state.below_since or now
         time_at_speed = _secs(state.entered_at, below_since)
         hold = min(max(time_at_speed, cfg.hold_min_s), cfg.hold_max_s)
@@ -137,6 +161,8 @@ def decide(snap: Snapshot, state: RoomState, cfg: Config = DEFAULT) -> tuple[Dec
             ok, gate = _gate(snap, cfg)
             if not ok:
                 return None, replace(state, below_since=below_since)
+            if state.entered_for == "odor":  # the smell cleared (PM2.5 never asked for Medium)
+                return Decision(Speed.AUTO, Reason("odor_clear", snap.room.voc, cfg.voc_exit)), state.at(Speed.AUTO, now)
             return Decision(Speed.AUTO, Reason("step_down", pm, cfg.auto)), state.at(Speed.AUTO, now)
         return Decision(nxt, Reason("step_down", pm, exit_level(current, cfg))), state.at(nxt, now)
 
