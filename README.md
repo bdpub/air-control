@@ -1,0 +1,54 @@
+# Air control
+
+Purifier speeds and air-quality alerts for Home Assistant, as small pure Python modules with table-driven tests.
+
+**Status: step 1 of 6. Decision modules and tests only; not yet an installable integration.**
+The Home Assistant glue (coordinator, entities, config flow) comes next and starts in *shadow* mode (shows what it
+would do, changes nothing).
+
+## Principles
+- **Act fast, notify carefully.** Purifiers react to 1-minute readings; push alerts follow sustained levels
+  (PM2.5 on the rolling 1-hour mean, as Canada's AQHI+ is defined).
+- **Rules are data with sources.** Every threshold in `levels.py` names its source: Health Canada / Environment
+  Canada, WHO, EU, Germany's UBA (CO₂) and WorkSafeBC (workplace CO₂). The US EPA is deliberately not used.
+- **Fail toward quiet and safe.** No data, stale data or an error hands the purifier back to its own Auto mode.
+- **Pure decisions, thin glue.** `rules.py` and `alerts.py` never read the clock, do I/O or import Home Assistant;
+  the same functions run in tests, in replays over history, and in the integration.
+
+## Modules
+| File | Responsibility |
+|---|---|
+| `levels.py` | thresholds and timings as data, each with its source; `Config` defaults |
+| `model.py` | types: `Snapshot` (what the rules see), `RoomState` (what they remember), `Decision` |
+| `rules.py` | `decide(snapshot, state, cfg)`: what speed a room's purifier should run at |
+| `alerts.py` | `evaluate(value, now, state, tiers)`: whether and how to notify; PM2.5 and CO₂ tiers |
+| `stats.py` | time-weighted mean (the 1-hour PM2.5 mean for alerts) |
+
+## The speed rules (`rules.py`, first match wins)
+| # | Condition | Result |
+|---|---|---|
+| 0 | purifier unavailable / switched off ≥ 30 s | nothing / back on |
+| 1 | room sensor unknown or > 10 min old | Winix Auto |
+| 2 | PM2.5 alert active (1-hour mean > 60) | Turbo; no step-down while it lasts |
+| 3 | band from the 1-minute reading | Medium ≥ 15 (WHO 24 h) · High ≥ 25 (EU daily limit) · Turbo ≥ 37.5 (WHO interim target 3) |
+| 4 | bedroom 22:00–07:00 | High capped to Medium; Turbo still allowed for spikes |
+| 5 | band above current for 1 min | raise (may skip speeds); at once on start-up |
+| 6 | below the current speed's exit (Turbo 25, High 15, Medium 10) for the hold | down one step; hold = time at that speed, 2–10 min. To Auto only if outdoor PM2.5 < 15 (bedrooms at night < 37.5) or unknown |
+| 7 | otherwise | no change |
+
+The WHO/EU values are 24-hour averages used as band edges that match the dashboard colours, not minute-level health
+requirements. Stability with steady smoke comes from leaving a speed only below the next-lower threshold plus the
+outdoor gate.
+
+## Tests
+```sh
+python3 -m venv .venv && .venv/bin/pip install pytest
+.venv/bin/python -m pytest -q
+```
+`tests/test_rules.py` has one test per rule and the named scenarios (puff, night spike in a bedroom, cooking,
+steady smoke 150/600 µg/m³, hazy-night and hazy-day gate, restarts, night starting/ending mid-event, a person
+changing the speed); `tests/sim.py` runs the rules minute by minute against a one-room air model
+(40 m³, 0.5/h exchange, 0.2/h deposition; per-speed clean-air rates are estimates).
+
+## License
+MIT
