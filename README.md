@@ -2,9 +2,15 @@
 
 Purifier speeds and air-quality alerts for Home Assistant, as small pure Python modules with table-driven tests.
 
-**Status: step 1 of 6. Decision modules and tests only; not yet an installable integration.**
-The Home Assistant glue (coordinator, entities, config flow) comes next and starts in *shadow* mode (shows what it
-would do, changes nothing).
+**Status: step 2 of 6, shadow mode.** Installable from the Marketplace (custom repository, Integration). It
+observes each room's PM2.5 and purifier, decides with the pure modules, shows its plan (one sensor per room:
+"<room> air control plan", with the reason and its source) and appends **plan** entries to the room's activity log,
+but **never sends a command**: the existing automations stay in charge. Active mode comes room by room later.
+
+### Set up
+1. Marketplace → *Add from a GitHub link* → this repo, category Integration → download → restart Home Assistant.
+2. Settings → Devices & services → Add integration → **Air control**: pick the purifiers, which are in bedrooms, an
+   optional outdoor PM2.5 sensor, then each room's PM2.5 sensor and (optionally) its activity-log `input_text`.
 
 ## Principles
 - **Act fast, notify carefully.** Purifiers react to 1-minute readings; push alerts follow sustained levels
@@ -23,6 +29,9 @@ would do, changes nothing).
 | `rules.py` | `decide(snapshot, state, cfg)`: what speed a room's purifier should run at |
 | `alerts.py` | `evaluate(value, now, state, tiers)`: whether and how to notify; PM2.5 and CO₂ tiers |
 | `stats.py` | time-weighted mean (the 1-hour PM2.5 mean for alerts) |
+| `entries.py` | decisions → append-only log entries (`{"t":"plan",…}`, ≤ 255 characters) |
+| `coordinator.py` | the only module with timing and I/O: observe, call `rules`/`alerts`, record (shadow) |
+| `sensor.py`, `config_flow.py` | the plan sensors; set-up in the UI |
 
 ## The speed rules (`rules.py`, first match wins)
 | # | Condition | Result |

@@ -1,0 +1,25 @@
+{
+  "config": {
+    "abort": { "single_instance_allowed": "Air control is already set up." },
+    "step": {
+      "user": {
+        "title": "Air control (shadow mode)",
+        "description": "Pick the purifiers to plan for. Shadow mode only shows what it would do; it never changes a purifier.",
+        "data": {
+          "purifiers": "Purifiers",
+          "bedrooms": "Purifiers in bedrooms (quiet at night)",
+          "outdoor_pm25": "Outdoor PM2.5 sensor (optional)"
+        }
+      },
+      "room": {
+        "title": "Room for {purifier}",
+        "description": "The PM2.5 sensor in the same room drives the plan. Plans are appended to the activity log helper, if you pick one.",
+        "data": {
+          "name": "Room name",
+          "pm25": "PM2.5 sensor in this room",
+          "log": "Activity log helper (input_text, optional)"
+        }
+      }
+    }
+  }
+}

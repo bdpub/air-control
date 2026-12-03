@@ -1,0 +1,246 @@
+"""The only module with timing and I/O: observe Home Assistant, call the pure modules, record the outcome.
+
+Shadow mode: the plan evolves on its own (the purifier's real speed is not fed back, since the existing automation
+is still in charge) and nothing is sent to a purifier. Each decision updates the room's plan sensor and appends a
+"plan" entry to the room's activity log. PM2.5 alerts are evaluated on the rolling 1-hour mean of readings this
+integration has collected (persisted across restarts); until it has ~50 minutes of readings it does not evaluate them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import asdict, dataclass, field, fields
+from datetime import datetime, timedelta
+from typing import Any, Callable
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
+from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
+from homeassistant.helpers.start import async_at_started
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+
+from .alerts import PM25_TIERS, AlertState, active, evaluate
+from .entries import alert_plan_entry, plan_entry
+from .levels import DEFAULT, Config
+from .model import Decision, Reason, RoomObs, RoomState, Snapshot, Speed
+from .rules import decide
+from .stats import time_weighted_mean
+
+_LOGGER = logging.getLogger(__name__)
+STORE_VERSION = 1
+SAMPLE_WINDOW = timedelta(minutes=65)
+MIN_COVERAGE = timedelta(minutes=50)
+STATE_MAX_AGE = timedelta(minutes=30)  # older remembered timers are rebuilt from observation
+DEDUPE = timedelta(minutes=10)  # don't log the same plan again within this time
+_BAD = (STATE_UNAVAILABLE, STATE_UNKNOWN)
+
+
+@dataclass
+class RoomConf:
+    name: str
+    fan: str
+    pm25: str
+    log: str | None = None
+    bedroom: bool = False
+
+
+@dataclass
+class Room:
+    conf: RoomConf
+    state: RoomState = field(default_factory=RoomState)
+    alert: AlertState = field(default_factory=AlertState)
+    samples: list[tuple[datetime, float]] = field(default_factory=list)
+    plan: Speed = Speed.AUTO
+    reason: Reason | None = None
+    decided_at: datetime | None = None
+    last_logged: tuple[str, datetime] | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def _float(st: State | None) -> float | None:
+    if st is None or st.state in _BAD:
+        return None
+    try:
+        return float(st.state)
+    except ValueError:
+        return None
+
+
+def _age(st: State | None, now: datetime) -> float:
+    if st is None:
+        return float("inf")
+    seen = getattr(st, "last_reported", None) or st.last_updated
+    return (now - seen).total_seconds()
+
+
+# ---- (de)serialising the pure state for the Store ----
+def _enc(v: Any) -> Any:
+    if isinstance(v, datetime):
+        return v.isoformat()
+    if isinstance(v, Speed):
+        return int(v)
+    return v
+
+
+def _dec_state(cls, d: dict[str, Any]):
+    out = {}
+    for f in fields(cls):
+        if f.name not in d:
+            continue
+        v = d[f.name]
+        if isinstance(v, str) and ("since" in f.name or f.name.endswith("_at")):
+            v = dt_util.parse_datetime(v)
+        if f.name == "speed":
+            v = Speed(v)
+        out[f.name] = v
+    return cls(**out)
+
+
+class AirControl:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, cfg: Config = DEFAULT) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.cfg = cfg
+        self.mode: str = entry.data.get("mode", "shadow")
+        self.outdoor: str | None = entry.data.get("outdoor_pm25")
+        self.rooms: dict[str, Room] = {r["fan"]: Room(RoomConf(**r)) for r in entry.data.get("rooms", [])}
+        self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, f"air_control.{entry.entry_id}")
+        self._unsubs: list[CALLBACK_TYPE] = []
+        self._listeners: list[Callable[[], None]] = []
+
+    # ---------- lifecycle ----------
+    async def async_load(self) -> None:
+        data = await self._store.async_load() or {}
+        saved_at = dt_util.parse_datetime(data.get("saved_at", "")) if data.get("saved_at") else None
+        fresh = saved_at is None or dt_util.now() - saved_at > STATE_MAX_AGE
+        for fan, d in (data.get("rooms") or {}).items():
+            room = self.rooms.get(fan)
+            if room is None:
+                continue
+            try:
+                room.alert = _dec_state(AlertState, d.get("alert", {}))  # alert state is kept (no repeat, no lost clear)
+                room.samples = [(dt_util.parse_datetime(t), v) for t, v in d.get("samples", [])]
+                if not fresh:
+                    room.state = _dec_state(RoomState, d.get("state", {}))
+                    room.plan = room.state.speed
+            except (TypeError, ValueError) as err:  # never let a bad file stop the integration
+                _LOGGER.warning("Ignoring saved state for %s: %s", fan, err)
+
+    def _data(self) -> dict[str, Any]:
+        return {
+            "saved_at": dt_util.now().isoformat(),
+            "rooms": {
+                fan: {
+                    "state": {k: _enc(v) for k, v in asdict(r.state).items()},
+                    "alert": {k: _enc(v) for k, v in asdict(r.alert).items()},
+                    "samples": [[t.isoformat(), v] for t, v in r.samples],
+                }
+                for fan, r in self.rooms.items()
+            },
+        }
+
+    @callback
+    def start(self) -> None:
+        @callback
+        def _go(_hass: HomeAssistant | None = None) -> None:
+            watched = [e for r in self.rooms.values() for e in (r.conf.pm25, r.conf.fan)] + ([self.outdoor] if self.outdoor else [])
+            self._unsubs.append(async_track_state_change_event(self.hass, watched, self._on_change))
+            self._unsubs.append(async_track_time_interval(self.hass, self._on_tick, timedelta(seconds=60)))
+            self._on_tick(None)
+
+        self._unsubs.append(async_at_started(self.hass, _go))
+
+    @callback
+    def stop(self) -> None:
+        for u in self._unsubs:
+            u()
+        self._unsubs.clear()
+
+    # ---------- triggers ----------
+    @callback
+    def _on_change(self, event: Event) -> None:
+        eid = event.data["entity_id"]
+        for room in self.rooms.values():
+            if eid in (room.conf.pm25, room.conf.fan) or eid == self.outdoor:
+                self.hass.async_create_task(self._evaluate(room))
+
+    @callback
+    def _on_tick(self, _now: datetime | None) -> None:
+        for room in self.rooms.values():
+            self.hass.async_create_task(self._evaluate(room))
+
+    # ---------- one room ----------
+    def _observe(self, room: Room, now: datetime) -> RoomObs:
+        pm = self.hass.states.get(room.conf.pm25)
+        fan = self.hass.states.get(room.conf.fan)
+        available = fan is not None and fan.state not in _BAD
+        on = available and fan.state == STATE_ON
+        return RoomObs(
+            pm25=_float(pm),
+            pm25_age_s=_age(pm, now),
+            is_bedroom=room.conf.bedroom,
+            fan_available=available,
+            fan_on=on,
+            fan_off_age_s=(now - fan.last_changed).total_seconds() if available and not on else 0,
+            fan_speed=None,  # shadow: the plan evolves on its own; the real speed is set by the existing automation
+        )
+
+    async def _evaluate(self, room: Room) -> None:
+        async with room.lock:
+            try:
+                await self._step(room)
+            except Exception:  # noqa: BLE001 - one room's error must not stop the others
+                _LOGGER.exception("Air control: evaluating %s failed", room.conf.name)
+
+    async def _step(self, room: Room) -> None:
+        now = dt_util.now()
+        obs = self._observe(room, now)
+
+        # readings for the 1-hour mean
+        if obs.pm25 is not None and obs.pm25_age_s <= self.cfg.sensor_stale_s:
+            room.samples.append((now, obs.pm25))
+        room.samples = [(t, v) for t, v in room.samples if now - t <= SAMPLE_WINDOW]
+        covered = room.samples and now - room.samples[0][0] >= MIN_COVERAGE
+        mean = time_weighted_mean(room.samples, now) if covered else None
+
+        actions, room.alert = evaluate(mean, now, room.alert, PM25_TIERS)
+        for action in actions:
+            await self._log(room, alert_plan_entry(action, mean, int(now.timestamp())), key=f"alert:{action}", now=now)
+
+        out = self.hass.states.get(self.outdoor) if self.outdoor else None
+        snap = Snapshot(
+            now=now,
+            room=obs,
+            outdoor_pm25=_float(out),
+            outdoor_age_s=_age(out, now),
+            alert_active=active(room.alert),
+        )
+        decision, room.state = decide(snap, room.state, self.cfg)
+        if decision is not None:
+            self._record(room, decision, now)
+            await self._log(room, plan_entry(decision, int(now.timestamp())), key=f"{decision.target}:{decision.reason.code}", now=now)
+        self._store.async_delay_save(self._data, 10)
+
+    @callback
+    def _record(self, room: Room, d: Decision, now: datetime) -> None:
+        room.plan, room.reason, room.decided_at = d.target, d.reason, now
+        for cb in list(self._listeners):
+            cb()
+
+    async def _log(self, room: Room, entry: str, *, key: str, now: datetime) -> None:
+        """Append one entry to the room's activity log (skipping an identical plan logged moments ago)."""
+        if not room.conf.log:
+            return
+        if room.last_logged and room.last_logged[0] == key and now - room.last_logged[1] < DEDUPE:
+            return
+        room.last_logged = (key, now)
+        await self.hass.services.async_call("input_text", "set_value", {"entity_id": room.conf.log, "value": entry}, blocking=True)
+
+    # ---------- for entities ----------
+    @callback
+    def add_listener(self, cb: Callable[[], None]) -> CALLBACK_TYPE:
+        self._listeners.append(cb)
+        return lambda: self._listeners.remove(cb)
