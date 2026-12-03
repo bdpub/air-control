@@ -141,6 +141,9 @@ class AirControl:
         self.mode: str = entry.data.get("mode", "shadow")
         self.outdoor: str | None = entry.data.get("outdoor_pm25")
         self.rooms: dict[str, Room] = {r["fan"]: Room(RoomConf(**r)) for r in entry.data.get("rooms", [])}
+        # per-room rules (Settings → Air control → Configure); before it was set, the smell rule ran outside bedrooms
+        default = [fan for fan, r in self.rooms.items() if not r.conf.bedroom]
+        self.smell_rooms: set[str] = set(entry.options.get("smell_rooms", default))
         self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, f"air_control.{entry.entry_id}")
         self._unsubs: list[CALLBACK_TYPE] = []
         self._listeners: list[Callable[[], None]] = []
@@ -226,6 +229,7 @@ class AirControl:
             voc=_fresh(self.hass.states.get(room.conf.voc) if room.conf.voc else None, now, self.cfg.sensor_stale_s),
             odor=_int(_fresh(self.hass.states.get(room.conf.odor) if room.conf.odor else None, now, self.cfg.sensor_stale_s)),
             brightness=_fresh(self.hass.states.get(room.conf.light) if room.conf.light else None, now, 3600),
+            smell_rule=room.conf.fan in self.smell_rooms,
         )
 
     async def _evaluate(self, room: Room) -> None:

@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig, TextSelector
 
@@ -35,6 +36,11 @@ def _suggest_pm25(hass, fan: str) -> str | None:
 
 class AirControlConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        return AirControlOptionsFlow()
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}
@@ -91,3 +97,22 @@ class AirControlConfigFlow(ConfigFlow, domain=DOMAIN):
             }
         )
         return self.async_show_form(step_id="room", data_schema=schema, description_placeholders={"purifier": name})
+
+
+class AirControlOptionsFlow(OptionsFlow):
+    """Per-room rules. Today: which rooms use "smell in a dark room" (Medium while it smells and the room is dark)."""
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        rooms = self.config_entry.data.get("rooms", [])
+        fans = [r["fan"] for r in rooms]
+        if user_input is not None:
+            return self.async_create_entry(data={"smell_rooms": [f for f in user_input.get("smell_rooms", []) if f in fans]})
+        current = self.config_entry.options.get("smell_rooms", [r["fan"] for r in rooms if not r.get("bedroom")])
+        schema = vol.Schema(
+            {
+                vol.Optional("smell_rooms", default=current): EntitySelector(
+                    EntitySelectorConfig(domain="fan", multiple=True, include_entities=fans)
+                ),
+            }
+        )
+        return self.async_show_form(step_id="init", data_schema=schema)

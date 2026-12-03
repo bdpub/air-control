@@ -32,6 +32,7 @@ class RoomObs:
     voc: float | None = None  # VOC index in the room (AirGradient), None if unknown
     odor: int | None = None  # the purifier's own odor sensor: 1 Good, 2 Fair, 3 Poor; None if unknown
     brightness: float | None = None  # the purifier's light sensor; None if unknown
+    smell_rule: bool = False  # this room uses "smell in a dark room" (a per-room setting; default: not bedrooms)
 
 
 @dataclass(frozen=True)

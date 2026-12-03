@@ -14,6 +14,7 @@ DARK, LIT = 2, 28  # the purifier's light sensor: lit ~25-30, dark 1-3
 
 
 def snap(pm=3.5, now=at(19, 23), **room) -> Snapshot:
+    room.setdefault("smell_rule", True)  # the room uses the rule (a per-room setting)
     return Snapshot(now=now, room=RoomObs(pm25=pm, **room))
 
 
@@ -34,8 +35,17 @@ def test_lit_room_is_left_to_winix_auto():
     assert not odor_active(snap(voc=223, odor=2, brightness=LIT), was=False)
 
 
-def test_bedrooms_are_left_quiet():
-    assert not odor_active(snap(voc=223, odor=2, brightness=DARK, is_bedroom=True), was=False)
+def test_only_rooms_that_use_the_rule():
+    assert not odor_active(snap(voc=223, odor=2, brightness=DARK, smell_rule=False), was=False)
+    assert not odor_active(snap(voc=223, odor=2, brightness=DARK, smell_rule=False), was=True)
+
+
+def test_a_bedroom_that_uses_the_rule_gets_medium_at_night_like_any_room():
+    # Medium is what the night cap already allows in bedrooms (High is capped to Medium)
+    s = snap(voc=200, odor=2, brightness=DARK, is_bedroom=True, now=at(23, 30))
+    d, st = decide(s, state())
+    d, st = decide(snap(voc=200, odor=2, brightness=DARK, is_bedroom=True, now=at(23, 31)), st)
+    assert d and d.target == M and d.reason.code == "odor"
 
 
 def test_either_sensor_starts_it():
@@ -70,4 +80,6 @@ def test_pm25_still_wins_when_it_asks_for_more():
 
 def test_unknown_sensors_change_nothing():
     d, st = decide(snap(), state())
+    assert d is None and not st.odor
+    d, st = decide(snap(voc=223, odor=2, brightness=DARK, smell_rule=False), state())
     assert d is None and not st.odor

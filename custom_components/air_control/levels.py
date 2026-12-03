@@ -63,7 +63,7 @@ class Config:
     sensor_stale_s: float = 10 * 60
     # bedrooms are quiet at night: High is capped to Medium (Turbo stays allowed for spikes)
     night: tuple[time, time] = (time(22, 0), time(7, 0))
-    # smell in a dark room (not bedrooms): Medium while VOC >= voc_enter or Winix odor >= Fair, until VOC < voc_exit
+    # smell in a dark room (rooms where it's turned on): Medium while VOC >= voc_enter or Winix odor >= Fair, until VOC < voc_exit
     # and Winix odor is Good. "Dark" = the purifier's own light sensor at or below dark_max (lit ~25-30, dark 1-3).
     voc_enter: Level = VOC_ENTER
     voc_exit: Level = VOC_EXIT

@@ -64,10 +64,11 @@ MIT
 
 ### Smell in a dark room (v0.3.0, shadow)
 Winix Auto drops to its sleep airflow when its light sensor reads dark, whatever its odor sensor says (seen
-2026-12-02: living room dark, VOC 223, Winix odor Fair, fan at Sleep). In rooms that are not bedrooms, when the room
-is dark (purifier light sensor ≤ 10) and there is a smell (VOC index ≥ 150, Sensirion's purifier example, or Winix
+2026-12-02: living room dark, VOC 223, Winix odor Fair, fan at Sleep). In the rooms where it's turned on (Settings → Air control → **Configure**; before
+v0.4.0 and until set: every room that isn't a bedroom), when the room is dark (purifier light sensor ≤ 10) and there is a smell (VOC index ≥ 150, Sensirion's purifier example, or Winix
 odor Fair or worse), the plan is at least **Medium** until VOC < 120 and Winix odor is Good; then back to Auto after
 the usual hold ("smell cleared"). Darkness is needed to start, not to continue. PM2.5 still wins when it asks for
 more. Sensors are found by naming convention (`..._voc_index`, `sensor.winix_<room>_air_quality`,
-`..._ambient_brightness`) and shown on the plan sensor.
+`..._ambient_brightness`) and shown on the plan sensor, with `smell_rule` (turned on for the room) and
+`smell_in_dark_room` (active now). Automations can act on `smell_in_dark_room` without knowing any room names.
 

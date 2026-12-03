@@ -1,6 +1,8 @@
 {
   "config": {
-    "abort": { "single_instance_allowed": "Air control is already set up." },
+    "abort": {
+      "single_instance_allowed": "Air control is already set up."
+    },
     "step": {
       "user": {
         "title": "Air control (shadow mode)",
@@ -18,6 +20,17 @@
           "name": "Room name",
           "pm25": "PM2.5 sensor in this room",
           "log": "Activity log helper (input_text, optional)"
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Air control: per-room rules",
+        "description": "Smell in a dark room: in these rooms, when the purifier's light sensor reads dark and there's a smell (VOC 150+ or the purifier's odor sensor Fair or worse), plan Medium until it clears. Winix Auto would otherwise stay at its sleep airflow in the dark.",
+        "data": {
+          "smell_rooms": "Purifiers that use \"smell in a dark room\""
         }
       }
     }

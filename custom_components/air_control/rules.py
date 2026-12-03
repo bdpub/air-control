@@ -7,8 +7,8 @@ every 15 minutes and on start, applies the decision, and persists the state. Rul
 1. room sensor unknown or stale -> back to Winix Auto (fail toward quiet and safe)
 2. PM2.5 alert active (1-hour mean, see alerts.py) -> Turbo at once, no step-down while it lasts
 3. target band from the 1-minute reading: Medium >= 15, High >= 25, Turbo >= 37.5
-3b. smell in a dark room (not bedrooms): at least Medium while VOC >= 150 or Winix odor >= Fair, until VOC < 120
-   and odor Good (Winix Auto would sit at its sleep airflow in the dark; in a lit room it handles odor itself)
+3b. smell in a dark room (rooms where it's turned on): at least Medium while VOC >= 150 or Winix odor >= Fair, until
+   VOC < 120 and odor Good (Winix Auto would sit at its sleep airflow in the dark; in a lit room it handles odor itself)
 4. bedroom at night: High capped to Medium (Turbo stays allowed for spikes)
 5. target above current for raise_after_s -> raise at once (may skip speeds)
 6. reading below the current speed's exit (Turbo 25, High 15, Medium 10) for the hold
@@ -70,9 +70,9 @@ def _gate(snap: Snapshot, cfg: Config) -> tuple[bool, Level]:
 
 def odor_active(snap: Snapshot, was: bool, cfg: Config = DEFAULT) -> bool:
     """The smell-in-a-dark-room floor, with hysteresis. Needs darkness to start, not to continue (our own Medium
-    would otherwise end it); never in bedrooms."""
+    would otherwise end it); only in rooms where the rule is turned on (RoomObs.smell_rule)."""
     r = snap.room
-    if r.is_bedroom:
+    if not r.smell_rule:
         return False
     smell_on = (r.voc is not None and r.voc >= cfg.voc_enter.value) or (r.odor is not None and r.odor >= 2)
     smell_gone = (r.voc is None or r.voc < cfg.voc_exit.value) and (r.odor is None or r.odor <= 1)

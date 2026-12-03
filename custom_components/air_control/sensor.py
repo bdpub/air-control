@@ -61,5 +61,6 @@ class PlanSensor(SensorEntity):
             "voc_sensor": r.conf.voc,
             "odor_sensor": r.conf.odor,
             "light_sensor": r.conf.light,
-            "smell_in_dark_room": r.state.odor,
+            "smell_rule": r.conf.fan in self._coord.smell_rooms,  # the rule is turned on for this room
+            "smell_in_dark_room": r.state.odor,  # ... and is active now (automations act on this)
         }
