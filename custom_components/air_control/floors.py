@@ -1,7 +1,8 @@
 """Floors under the PM2.5 ladder: reasons to run at least Medium that aren't particles. Pure: no clock, no I/O.
 
 From the indoor-air review of 2026-12-02 (research/voc-review in the owner's home-assistant repo):
-- **VOC burst** (every room): a sharp rise above the room's own recent baseline asks for Medium, never more (a thin
+- **VOC burst** (rooms where it's on; by default only starting in the dark, owner 2026-12-02: the problem to solve
+  is Winix dropping to sleep airflow in the dark): a sharp rise above the room's own recent baseline asks for Medium, never more (a thin
   carbon pre-filter adds little; High/Turbo cost noise and carbon). Ends when the excess has mostly decayed, or after
   45 min, when it hands over to ventilation advice and pauses for an hour.
 - **Smell in a dark room** (rooms where it's turned on): Winix Auto sits at its sleep airflow in the dark even when
@@ -110,6 +111,8 @@ def voc_burst(snap: Snapshot, st: RoomState, night: bool, cfg: FloorConfig = FLO
         return replace(st, voc_peak=peak), ""
     if st.voc_quiet_at and now < st.voc_quiet_at:
         return st, ""
+    if r.voc_dark_only and not (r.brightness is not None and r.brightness <= cfg.dark_max):
+        return replace(st, voc_above_since=None), ""  # dark-only room in daylight: Winix's own Auto is in charge
     b = r.voc_base
     enter, rise = (cfg.night_enter, cfg.night_rise) if _night_bedroom(snap, night) else (cfg.enter, cfg.rise)
     if b is None or v < enter or v - b < rise:  # V2 not met

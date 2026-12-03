@@ -150,6 +150,8 @@ class AirControl:
         # outside bedrooms
         self.smell_rooms: set[str] = set(entry.options.get("smell_rooms", [f for f, r in self.rooms.items() if not r.conf.bedroom]))
         self.voc_rooms: set[str] = set(entry.options.get("voc_rooms", list(self.rooms)))
+        # VOC bursts start only in the dark, except in rooms listed here (daylight too)
+        self.voc_day_rooms: set[str] = set(entry.options.get("voc_day_rooms", []))
         self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, f"air_control.{entry.entry_id}")
         self._unsubs: list[CALLBACK_TYPE] = []
         self._listeners: list[Callable[[], None]] = []
@@ -241,6 +243,7 @@ class AirControl:
             brightness=_fresh(self.hass.states.get(room.conf.light) if room.conf.light else None, now, 3600),
             smell_rule=room.conf.fan in self.smell_rooms,
             voc_rule=room.conf.fan in self.voc_rooms,
+            voc_dark_only=room.conf.fan not in self.voc_day_rooms,
             voc_base=voc_baseline(room.voc_samples, now),
             voc_warming=room.voc_warm_until is not None and now < room.voc_warm_until,
             co2=_fresh(self.hass.states.get(room.conf.co2) if room.conf.co2 else None, now, self.cfg.sensor_stale_s),

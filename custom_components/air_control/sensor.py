@@ -86,6 +86,7 @@ class PlanSensor(SensorEntity):
             "floor_reason": self._floor() or None,
             "floor_end": r.state.floor_end or None,
             "voc_rule": r.conf.fan in self._coord.voc_rooms,
+            "voc_dark_only": r.conf.fan not in self._coord.voc_day_rooms,
             "smell_rule": r.conf.fan in self._coord.smell_rooms,
             "voc_base": round(r.voc_samples and _base(r) or 0) or None,
             "voc_warming": bool(r.voc_warm_until and r.voc_warm_until > dt_util.now()),

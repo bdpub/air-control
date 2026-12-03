@@ -34,6 +34,7 @@ class RoomObs:
     brightness: float | None = None  # the purifier's light sensor; None if unknown
     smell_rule: bool = False  # this room uses "smell in a dark room" (per-room setting)
     voc_rule: bool = False  # this room uses "VOC burst" (per-room setting)
+    voc_dark_only: bool = False  # ... and a burst may only START in the dark (Winix drops to sleep airflow then)
     voc_base: float | None = None  # the room's recent VOC baseline (floors.baseline), None until known
     voc_warming: bool = False  # the VOC monitor is re-learning after a gap or restart: no new bursts
     co2: float | None = None  # ppm, for ventilation advice

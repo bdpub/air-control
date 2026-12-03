@@ -107,10 +107,17 @@ class AirControlOptionsFlow(OptionsFlow):
         fans = [r["fan"] for r in rooms]
         if user_input is not None:
             pick = lambda k: [f for f in user_input.get(k, []) if f in fans]  # noqa: E731
-            return self.async_create_entry(data={"voc_rooms": pick("voc_rooms"), "smell_rooms": pick("smell_rooms")})
+            return self.async_create_entry(data={"voc_rooms": pick("voc_rooms"), "voc_day_rooms": pick("voc_day_rooms"), "smell_rooms": pick("smell_rooms")})
         opts = self.config_entry.options
         voc = opts.get("voc_rooms", fans)
         smell = opts.get("smell_rooms", [r["fan"] for r in rooms if not r.get("bedroom")])
         sel = EntitySelector(EntitySelectorConfig(domain="fan", multiple=True, include_entities=fans))
-        schema = vol.Schema({vol.Optional("voc_rooms", default=voc): sel, vol.Optional("smell_rooms", default=smell): sel})
+        day = opts.get("voc_day_rooms", [])
+        schema = vol.Schema(
+            {
+                vol.Optional("voc_rooms", default=voc): sel,
+                vol.Optional("voc_day_rooms", default=day): sel,
+                vol.Optional("smell_rooms", default=smell): sel,
+            }
+        )
         return self.async_show_form(step_id="init", data_schema=schema)

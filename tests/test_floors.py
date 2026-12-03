@@ -208,3 +208,18 @@ def test_state_round_trips_through_the_store_encoding():
     timestamps = [f.name for f in fields(RS) if "datetime" in str(f.type)]
     assert {"voc_started_at", "advice_until", "odor_quiet_at", "co2_high_since"} <= set(timestamps)
     assert isinstance(enc["voc_started_at"], str)
+
+
+# dark-only (the default in the integration): a burst starts only in the dark, and continues if the light comes on
+def test_voc_burst_dark_only():
+    vocs = [300] * 6 + [100] * 12
+    lit = replay([{"voc": v, "brightness": LIT} for v in vocs], room={"voc_dark_only": True}, history=warm_history(80))
+    assert all(s == A for _, s, _, _ in lit)  # daylight: Winix's own Auto is in charge
+    dark = replay([{"voc": v, "brightness": DARK} for v in vocs], room={"voc_dark_only": True}, history=warm_history(80))
+    assert first(dark, "voc_burst") is not None
+    mixed = [{"voc": 300, "brightness": DARK}] * 3 + [{"voc": 300, "brightness": LIT}] * 3 + [{"voc": 100, "brightness": LIT}] * 12
+    run = replay(mixed, room={"voc_dark_only": True}, history=warm_history(80))
+    assert run[4][1] == M  # the light coming on doesn't end a burst
+    assert first(run, "voc_clear") is not None
+    unknown = replay([{"voc": v} for v in vocs], room={"voc_dark_only": True}, history=warm_history(80))
+    assert all(s == A for _, s, _, _ in unknown)  # brightness unknown: don't guess
