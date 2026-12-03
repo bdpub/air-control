@@ -1,0 +1,5 @@
+# Test image: the pure modules need only Python and pytest (no Home Assistant). Run with scripts/test.sh.
+FROM python:3.14-slim
+RUN pip install --no-cache-dir pytest
+WORKDIR /src
+CMD ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]

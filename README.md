@@ -51,8 +51,7 @@ outdoor gate.
 
 ## Tests
 ```sh
-python3 -m venv .venv && .venv/bin/pip install pytest
-.venv/bin/python -m pytest -q
+scripts/test.sh            # Docker: Python 3.14 + pytest, ~2 s; extra arguments go to pytest
 ```
 `tests/test_rules.py` has one test per rule and the named scenarios (puff, night spike in a bedroom, cooking,
 steady smoke 150/600 µg/m³, hazy-night and hazy-day gate, restarts, night starting/ending mid-event, a person
