@@ -23,6 +23,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .alerts import PM25_TIERS, AlertState, active, evaluate
+from .floors import baseline as voc_baseline, update_history
 from .entries import alert_plan_entry, plan_entry
 from .levels import DEFAULT, Config
 from .model import Decision, Reason, RoomObs, RoomState, Snapshot, Speed
@@ -49,6 +50,7 @@ class RoomConf:
     voc: str | None = None
     odor: str | None = None
     light: str | None = None
+    co2: str | None = None
 
 
 @dataclass
@@ -57,6 +59,8 @@ class Room:
     state: RoomState = field(default_factory=RoomState)
     alert: AlertState = field(default_factory=AlertState)
     samples: list[tuple[datetime, float]] = field(default_factory=list)
+    voc_samples: list[tuple[datetime, float]] = field(default_factory=list)  # minute readings for the VOC baseline
+    voc_warm_until: datetime | None = None  # the VOC monitor is re-learning until then (after a gap or restart)
     plan: Speed = Speed.AUTO
     reason: Reason | None = None
     decided_at: datetime | None = None
@@ -105,7 +109,7 @@ def _dec_state(cls, d: dict[str, Any]):
         if f.name not in d:
             continue
         v = d[f.name]
-        if isinstance(v, str) and ("since" in f.name or f.name.endswith("_at")):
+        if isinstance(v, str) and "datetime" in str(f.type):  # every timestamp field is typed datetime | None
             v = dt_util.parse_datetime(v)
         if f.name == "speed":
             v = Speed(v)
@@ -129,6 +133,7 @@ def _related(hass: HomeAssistant, conf: RoomConf) -> RoomConf:
             "voc": pick(conf.voc, conf.pm25.replace("_pm2_5", "_voc_index")),
             "odor": pick(conf.odor, f"sensor.{base}_air_quality"),
             "light": pick(conf.light, f"sensor.{base}_ambient_brightness"),
+            "co2": pick(conf.co2, conf.pm25.replace("_pm2_5", "_carbon_dioxide")),
         }
     )
 
@@ -141,9 +146,10 @@ class AirControl:
         self.mode: str = entry.data.get("mode", "shadow")
         self.outdoor: str | None = entry.data.get("outdoor_pm25")
         self.rooms: dict[str, Room] = {r["fan"]: Room(RoomConf(**r)) for r in entry.data.get("rooms", [])}
-        # per-room rules (Settings → Air control → Configure); before it was set, the smell rule ran outside bedrooms
-        default = [fan for fan, r in self.rooms.items() if not r.conf.bedroom]
-        self.smell_rooms: set[str] = set(entry.options.get("smell_rooms", default))
+        # per-room rules (Settings → Air control → Configure). Defaults: VOC bursts everywhere; smell in a dark room
+        # outside bedrooms
+        self.smell_rooms: set[str] = set(entry.options.get("smell_rooms", [f for f, r in self.rooms.items() if not r.conf.bedroom]))
+        self.voc_rooms: set[str] = set(entry.options.get("voc_rooms", list(self.rooms)))
         self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, f"air_control.{entry.entry_id}")
         self._unsubs: list[CALLBACK_TYPE] = []
         self._listeners: list[Callable[[], None]] = []
@@ -160,6 +166,8 @@ class AirControl:
             try:
                 room.alert = _dec_state(AlertState, d.get("alert", {}))  # alert state is kept (no repeat, no lost clear)
                 room.samples = [(dt_util.parse_datetime(t), v) for t, v in d.get("samples", [])]
+                room.voc_samples = [(dt_util.parse_datetime(t), v) for t, v in d.get("voc_samples", [])]
+                room.voc_warm_until = dt_util.parse_datetime(d["voc_warm_until"]) if d.get("voc_warm_until") else None
                 if not fresh:
                     room.state = _dec_state(RoomState, d.get("state", {}))
                     room.plan = room.state.speed
@@ -174,6 +182,8 @@ class AirControl:
                     "state": {k: _enc(v) for k, v in asdict(r.state).items()},
                     "alert": {k: _enc(v) for k, v in asdict(r.alert).items()},
                     "samples": [[t.isoformat(), v] for t, v in r.samples],
+                    "voc_samples": [[t.isoformat(), v] for t, v in r.voc_samples],
+                    "voc_warm_until": r.voc_warm_until.isoformat() if r.voc_warm_until else None,
                 }
                 for fan, r in self.rooms.items()
             },
@@ -185,7 +195,7 @@ class AirControl:
         def _go(_hass: HomeAssistant | None = None) -> None:
             for r in self.rooms.values():
                 r.conf = _related(self.hass, r.conf)
-            watched = [e for r in self.rooms.values() for e in (r.conf.pm25, r.conf.fan, r.conf.voc, r.conf.odor, r.conf.light) if e]
+            watched = [e for r in self.rooms.values() for e in (r.conf.pm25, r.conf.fan, r.conf.voc, r.conf.odor, r.conf.light, r.conf.co2) if e]
             watched += [self.outdoor] if self.outdoor else []
             self._unsubs.append(async_track_state_change_event(self.hass, watched, self._on_change))
             self._unsubs.append(async_track_time_interval(self.hass, self._on_tick, timedelta(seconds=60)))
@@ -230,6 +240,10 @@ class AirControl:
             odor=_int(_fresh(self.hass.states.get(room.conf.odor) if room.conf.odor else None, now, self.cfg.sensor_stale_s)),
             brightness=_fresh(self.hass.states.get(room.conf.light) if room.conf.light else None, now, 3600),
             smell_rule=room.conf.fan in self.smell_rooms,
+            voc_rule=room.conf.fan in self.voc_rooms,
+            voc_base=voc_baseline(room.voc_samples, now),
+            voc_warming=room.voc_warm_until is not None and now < room.voc_warm_until,
+            co2=_fresh(self.hass.states.get(room.conf.co2) if room.conf.co2 else None, now, self.cfg.sensor_stale_s),
         )
 
     async def _evaluate(self, room: Room) -> None:
@@ -241,6 +255,10 @@ class AirControl:
 
     async def _step(self, room: Room) -> None:
         now = dt_util.now()
+        # the VOC baseline: one reading a minute (state changes come more often; the 1-minute tick fills quiet spells)
+        if not room.voc_samples or (now - room.voc_samples[-1][0]).total_seconds() >= 55:
+            voc_now = _fresh(self.hass.states.get(room.conf.voc) if room.conf.voc else None, now, self.cfg.sensor_stale_s)
+            room.voc_samples, room.voc_warm_until = update_history(room.voc_samples, now, voc_now, room.voc_warm_until)
         obs = self._observe(room, now)
 
         # readings for the 1-hour mean

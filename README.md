@@ -62,13 +62,24 @@ changing the speed); `tests/sim.py` runs the rules minute by minute against a on
 ## License
 MIT
 
-### Smell in a dark room (v0.3.0, shadow)
-Winix Auto drops to its sleep airflow when its light sensor reads dark, whatever its odor sensor says (seen
-2026-12-02: living room dark, VOC 223, Winix odor Fair, fan at Sleep). In the rooms where it's turned on (Settings → Air control → **Configure**; before
-v0.4.0 and until set: every room that isn't a bedroom), when the room is dark (purifier light sensor ≤ 10) and there is a smell (VOC index ≥ 150, Sensirion's purifier example, or Winix
-odor Fair or worse), the plan is at least **Medium** until VOC < 120 and Winix odor is Good; then back to Auto after
-the usual hold ("smell cleared"). Darkness is needed to start, not to continue. PM2.5 still wins when it asks for
-more. Sensors are found by naming convention (`..._voc_index`, `sensor.winix_<room>_air_quality`,
-`..._ambient_brightness`) and shown on the plan sensor, with `smell_rule` (turned on for the room) and
-`smell_in_dark_room` (active now). Automations can act on `smell_in_dark_room` without knowing any room names.
+### Floors: VOC bursts and smell in a dark room (v0.5.0)
+From the indoor-air review of 2026-12-02 (`floors.py`; tests in `tests/test_floors.py` follow its scenarios). Both ask
+for **Medium, never more** (a thin carbon pre-filter adds little; High/Turbo cost noise and carbon), each at most
+**45 min**, and a floor-entered Medium returns to Auto regardless of the outdoor PM2.5 gate. PM2.5 still wins when it
+asks for more; a PM2.5 alert overrides everything.
 
+| # | Condition | Result |
+|---|---|---|
+| V0 | VOC unknown or stale; or within 45 min after the monitor returns from a gap ≥ 5 min (or reports 0) | no VOC burst; baseline history cleared |
+| V1 | baseline B = median of the last 60 min, leaving out the newest 10 (≥ 20 readings) | — |
+| V2 | VOC ≥ 150 and VOC − B ≥ 80 for 2 readings (bedrooms 22–07: ≥ 200 and ≥ 120) | Medium; B0 frozen, peak tracked (`voc_burst`) |
+| V3 | VOC < max(120, B0 + 30), or VOC < B0 + 0.3 × (peak − B0) | Auto after the usual hold (`voc_clear`) |
+| V4 | not cleared after 45 min | Auto; advice `air_room` (or `range_hood` with PM2.5 ≥ 15, `keep_closed` with outdoor PM2.5 ≥ 15); no new burst for 60 min (`voc_vent`) |
+| D | dark (purifier light sensor ≤ 10) and Winix odor ≥ Fair; darkness needed to start, not to continue | Medium until Good (`odor_clear`), at most 45 min then a 60 min pause (`odor_cap`) |
+| V6 | CO₂ ≥ 1000 ppm for 10 min with VOC ≥ 150 | advice only (`air_room` / `keep_closed`) |
+
+Per-room settings: Settings → Air control → **Configure** (VOC burst: default every room; smell in a dark room:
+default rooms that aren't bedrooms). The plan sensor shows `floor` ("medium" while a floor holds the room, including
+the hold before stepping down), `floor_reason`, `floor_end`, `voc_base`, `voc_warming`, `advice`, so automations can
+act on `floor` without knowing room names. Sensors are found by naming convention (`..._voc_index`,
+`..._carbon_dioxide`, `sensor.winix_<room>_air_quality`, `..._ambient_brightness`).

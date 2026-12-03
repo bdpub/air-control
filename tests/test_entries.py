@@ -64,10 +64,12 @@ def test_every_entry_fits_the_helper():
     assert len(alert_plan_entry(Notify("Very high", "time-sensitive", everyone=True), 99999.9, 1796250010)) <= MAX_LEN
 
 
-def test_odor_entries_carry_the_voc_index():
-    from custom_components.air_control.levels import VOC_ENTER, VOC_EXIT
-
-    e = json.loads(plan_entry(Decision(Speed.MEDIUM, Reason("odor", 211.4, VOC_ENTER)), 1))
-    assert e == {"t": "plan", "req": "medium", "why": "odor", "voc": 211, "by": "air_control", "mode": "shadow", "at": 1}
-    c = json.loads(plan_entry(Decision(Speed.AUTO, Reason("odor_clear", 105, VOC_EXIT)), 1))
-    assert c["why"] == "odor_clear" and c["voc"] == 105 and "pm" not in c
+def test_floor_entries_carry_the_readings():
+    e = json.loads(plan_entry(Decision(Speed.MEDIUM, Reason("voc_burst", 262.4, None, 88.6)), 1))
+    assert e == {"t": "plan", "req": "medium", "why": "voc_burst", "voc": 262, "base": 89, "by": "air_control", "mode": "shadow", "at": 1}
+    c = json.loads(plan_entry(Decision(Speed.AUTO, Reason("voc_clear", 105)), 1))
+    assert c["why"] == "voc_clear" and c["voc"] == 105 and "pm" not in c
+    v = json.loads(plan_entry(Decision(Speed.AUTO, Reason("voc_vent", 240)), 1))
+    assert v["why"] == "voc_vent"
+    o = json.loads(plan_entry(Decision(Speed.MEDIUM, Reason("odor", 2)), 1))
+    assert o["why"] == "odor" and o["odor"] == 2 and "voc" not in o

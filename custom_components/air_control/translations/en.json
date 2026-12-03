@@ -28,8 +28,9 @@
     "step": {
       "init": {
         "title": "Air control: per-room rules",
-        "description": "Smell in a dark room: in these rooms, when the purifier's light sensor reads dark and there's a smell (VOC 150+ or the purifier's odor sensor Fair or worse), plan Medium until it clears. Winix Auto would otherwise stay at its sleep airflow in the dark.",
+        "description": "VOC burst: a sharp rise above the room's own last hour (VOC 150+ and 80+ above it; bedrooms at night 200+ and 120+) runs Medium until it fades, at most 45 min, then suggests airing the room. Smell in a dark room: when the purifier's light sensor reads dark and its odor sensor says Fair or worse, Medium until Good, at most 45 min (Winix Auto would stay at its sleep airflow).",
         "data": {
+          "voc_rooms": "Purifiers that use \"VOC burst\"",
           "smell_rooms": "Purifiers that use \"smell in a dark room\""
         }
       }

@@ -9,7 +9,15 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .alerts import PM25_TIERS
 from .coordinator import AirControl, Room
+from homeassistant.util import dt as dt_util
+
 from .entries import SPEED_NAME, why
+from .floors import baseline
+from .model import Speed
+
+
+def _base(r: Room) -> float:
+    return baseline(r.voc_samples, dt_util.now()) or 0
 
 OPTIONS = list(SPEED_NAME.values())
 
@@ -37,6 +45,16 @@ class PlanSensor(SensorEntity):
     def _updated(self) -> None:
         self.async_write_ha_state()
 
+    def _floor(self) -> str:
+        st = self._room.state
+        if st.voc_on:
+            return "voc_burst"
+        if st.odor:
+            return "odor"
+        if st.speed == Speed.MEDIUM and st.entered_for in ("voc", "odor"):
+            return "voc_burst" if st.entered_for == "voc" else "odor"  # the hold before stepping down
+        return ""
+
     @property
     def native_value(self) -> str:
         return SPEED_NAME[self._room.plan]
@@ -61,6 +79,16 @@ class PlanSensor(SensorEntity):
             "voc_sensor": r.conf.voc,
             "odor_sensor": r.conf.odor,
             "light_sensor": r.conf.light,
-            "smell_rule": r.conf.fan in self._coord.smell_rooms,  # the rule is turned on for this room
-            "smell_in_dark_room": r.state.odor,  # ... and is active now (automations act on this)
+            # floors (floors.py): automations act on `floor` ("medium" while a VOC burst or a smell in the dark holds
+            # this room at Medium, including the step-down hold; None otherwise), `floor_reason` while on, `floor_end`
+            # after (voc_clear | voc_vent | odor_clear | odor_cap), `voc`/`voc_base` for the log, and `advice`
+            "floor": "medium" if self._floor() else None,
+            "floor_reason": self._floor() or None,
+            "floor_end": r.state.floor_end or None,
+            "voc_rule": r.conf.fan in self._coord.voc_rooms,
+            "smell_rule": r.conf.fan in self._coord.smell_rooms,
+            "voc_base": round(r.voc_samples and _base(r) or 0) or None,
+            "voc_warming": bool(r.voc_warm_until and r.voc_warm_until > dt_util.now()),
+            "advice": r.state.advice or None,
+            "co2_sensor": r.conf.co2,
         }

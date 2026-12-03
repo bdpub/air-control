@@ -32,7 +32,11 @@ class RoomObs:
     voc: float | None = None  # VOC index in the room (AirGradient), None if unknown
     odor: int | None = None  # the purifier's own odor sensor: 1 Good, 2 Fair, 3 Poor; None if unknown
     brightness: float | None = None  # the purifier's light sensor; None if unknown
-    smell_rule: bool = False  # this room uses "smell in a dark room" (a per-room setting; default: not bedrooms)
+    smell_rule: bool = False  # this room uses "smell in a dark room" (per-room setting)
+    voc_rule: bool = False  # this room uses "VOC burst" (per-room setting)
+    voc_base: float | None = None  # the room's recent VOC baseline (floors.baseline), None until known
+    voc_warming: bool = False  # the VOC monitor is re-learning after a gap or restart: no new bursts
+    co2: float | None = None  # ppm, for ventilation advice
 
 
 @dataclass(frozen=True)
@@ -54,8 +58,23 @@ class RoomState:
     below_since: datetime | None = None  # the reading has been below the current speed's exit since
     last_cmd_at: datetime | None = None
     fresh: bool = True  # no history yet (first run, or after a restart with stale state)
-    odor: bool = False  # the smell-in-a-dark-room floor is active (hysteresis: on at voc_enter, off below voc_exit)
-    entered_for: str = ""  # why the current speed was chosen ("odor" lets the step-down say the smell cleared)
+    entered_for: str = ""  # why the current speed was chosen ("odor" / "voc": the step-down says what cleared)
+    floor_end: str = ""  # why the last floor ended: voc_clear, voc_vent, odor_clear, odor_cap
+    # smell in a dark room (floors.dark_odor)
+    odor: bool = False
+    odor_started_at: datetime | None = None
+    odor_quiet_at: datetime | None = None
+    # VOC burst (floors.voc_burst)
+    voc_on: bool = False
+    voc_b0: float | None = None
+    voc_peak: float | None = None
+    voc_started_at: datetime | None = None
+    voc_above_since: datetime | None = None
+    voc_quiet_at: datetime | None = None
+    # ventilation advice (no speed change): air_room, range_hood, keep_closed
+    advice: str = ""
+    advice_until: datetime | None = None
+    co2_high_since: datetime | None = None
 
     def at(self, speed: Speed, now: datetime, commanded: bool = True, why: str = "") -> RoomState:
         return replace(
@@ -72,9 +91,10 @@ class RoomState:
 
 @dataclass(frozen=True)
 class Reason:
-    code: str  # e.g. "raise", "step_down", "night_cap", "sensor_offline", "outdoor_gate"
+    code: str  # e.g. "raise", "step_down", "night_cap", "sensor_offline", "voc_burst", "voc_clear", "odor"
     value: float | None = None
     limit: Level | None = None
+    base: float | None = None  # VOC burst: the baseline it rose from
 
 
 @dataclass(frozen=True)
