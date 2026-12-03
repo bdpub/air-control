@@ -1,4 +1,4 @@
-"""floors.py: VOC bursts and smell in a dark room, minute by minute (scenarios from the indoor-air review,
+"""floors.py: VOC bursts, minute by minute (scenarios from the indoor-air review,
 research/voc-review in the owner's home-assistant repo). Readings go through the same baseline helpers the
 integration uses (update_history -> baseline), then decide()."""
 
@@ -17,7 +17,7 @@ DARK, LIT = 2, 28
 
 
 def replay(minutes, start=at(14), state=None, room=None, outdoor=None, history=None):
-    """minutes: list of dicts per minute (voc, pm, odor, brightness, co2 ...). Returns [(minute, speed, decision, state)]."""
+    """minutes: list of dicts per minute (voc, pm, brightness, co2 ...). Returns [(minute, speed, decision, state)]."""
     room = {"voc_rule": True, **(room or {})}
     st = state or RoomState(speed=A, entered_at=start - timedelta(hours=1), fresh=False)
     samples, warm = history if history is not None else ([], None)
@@ -27,7 +27,7 @@ def replay(minutes, start=at(14), state=None, room=None, outdoor=None, history=N
         voc = m.get("voc")
         samples, warm = update_history(samples, now, voc, warm)
         obs = RoomObs(
-            pm25=m.get("pm", 3.0), voc=voc, odor=m.get("odor"), brightness=m.get("brightness"), co2=m.get("co2"),
+            pm25=m.get("pm", 3.0), voc=voc, brightness=m.get("brightness"), co2=m.get("co2"),
             voc_base=baseline(samples, now), voc_warming=warm is not None and now < warm, **room,
         )
         d, st = decide(Snapshot(now=now, room=obs, outdoor_pm25=m.get("outdoor", outdoor)), st)
@@ -148,26 +148,6 @@ def test_voc_medium_ignores_outdoor_gate():
     assert run[-1][1] == A
 
 
-# 14. dark Living Room, Winix Fair, VOC flat 175 -> Medium from the odor floor; a room without the rule -> Auto
-def test_dark_odor_floor_and_cap():
-    mins = [{"voc": 175, "odor": 2, "brightness": DARK}] * 70
-    on = replay(mins, room={"smell_rule": True}, history=warm_history(170))
-    assert first(on, "odor") is not None and first(on, "voc_burst") is None
-    cap = first(on, "odor_cap")
-    assert cap is not None and 45 <= cap <= 60  # at most 45 min, then a pause
-    off = replay(mins, room={"smell_rule": False}, history=warm_history(170))
-    assert all(s == A for _, s, _, _ in off)
-
-
-def test_dark_odor_needs_dark_to_start_and_ends_when_good():
-    lit = replay([{"odor": 2, "brightness": LIT}] * 5, room={"smell_rule": True, "voc_rule": False})
-    assert all(s == A for _, s, _, _ in lit)
-    mins = [{"odor": 2, "brightness": DARK}] * 5 + [{"odor": 2, "brightness": LIT}] * 5 + [{"odor": 1, "brightness": LIT}] * 10
-    run = replay(mins, room={"smell_rule": True, "voc_rule": False})
-    assert run[8][1] == M  # light on later doesn't end it
-    assert first(run, "odor_clear") is not None
-
-
 # V6: CO2 >= 1000 for 10 min with VOC >= 150 -> advice only (air_room, or keep_closed when outdoor air is bad)
 def test_co2_advice():
     run = replay([{"voc": 200, "co2": 1100}] * 12, history=warm_history(200))
@@ -206,7 +186,7 @@ def test_state_round_trips_through_the_store_encoding():
     st = run[-1][3]
     enc = {k: (v.isoformat() if hasattr(v, "isoformat") else int(v) if isinstance(v, Speed) else v) for k, v in asdict(st).items()}
     timestamps = [f.name for f in fields(RS) if "datetime" in str(f.type)]
-    assert {"voc_started_at", "advice_until", "odor_quiet_at", "co2_high_since"} <= set(timestamps)
+    assert {"voc_started_at", "advice_until", "voc_quiet_at", "co2_high_since"} <= set(timestamps)
     assert isinstance(enc["voc_started_at"], str)
 
 

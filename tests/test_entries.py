@@ -71,5 +71,3 @@ def test_floor_entries_carry_the_readings():
     assert c["why"] == "voc_clear" and c["voc"] == 105 and "pm" not in c
     v = json.loads(plan_entry(Decision(Speed.AUTO, Reason("voc_vent", 240)), 1))
     assert v["why"] == "voc_vent"
-    o = json.loads(plan_entry(Decision(Speed.MEDIUM, Reason("odor", 2)), 1))
-    assert o["why"] == "odor" and o["odor"] == 2 and "voc" not in o

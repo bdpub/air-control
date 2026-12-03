@@ -62,26 +62,25 @@ changing the speed); `tests/sim.py` runs the rules minute by minute against a on
 ## License
 MIT
 
-### Floors: VOC bursts and smell in a dark room (v0.5.0)
-From the indoor-air review of 2026-12-02 (`floors.py`; tests in `tests/test_floors.py` follow its scenarios). Both ask
-for **Medium, never more** (a thin carbon pre-filter adds little; High/Turbo cost noise and carbon), each at most
-**45 min**, and a floor-entered Medium returns to Auto regardless of the outdoor PM2.5 gate. PM2.5 still wins when it
-asks for more; a PM2.5 alert overrides everything.
+### VOC burst in a dark room (v0.6.0)
+**The problem:** in a dark room Winix's Auto drops to its sleep airflow whatever it smells (seen 2026-12-02: living
+room dark, VOC 223, fan at Sleep), and waking it to Auto doesn't help (it goes straight back to Sleep). **The rule:**
+in the dark, a sharp VOC rise (AirGradient, local) runs **Medium** until it fades, at most **45 min**, then hands back
+to Winix's Auto. In daylight Winix's own Auto stays in charge. From the indoor-air review of 2026-12-02 (`floors.py`;
+`tests/test_floors.py` follows its scenarios). Medium, never more: a thin carbon pre-filter adds little; High/Turbo
+cost noise and carbon. PM2.5 still wins when it asks for more; a PM2.5 alert overrides everything.
 
 | # | Condition | Result |
 |---|---|---|
-| V0 | VOC unknown or stale; or within 45 min after the monitor returns from a gap ≥ 5 min (or reports 0) | no VOC burst; baseline history cleared |
+| V0 | VOC unknown or stale; or within 45 min after the monitor returns from a gap ≥ 5 min (or reports 0) | no burst; baseline history cleared |
 | V1 | baseline B = median of the last 60 min, leaving out the newest 10 (≥ 20 readings) | — |
-| V2 | VOC ≥ 150 and VOC − B ≥ 80 for 2 readings (bedrooms 22–07: ≥ 200 and ≥ 120); **by default only starting in the dark** (purifier light sensor ≤ 10; continues if the light comes on) | Medium; B0 frozen, peak tracked (`voc_burst`) |
-| V3 | VOC < max(120, B0 + 30), or VOC < B0 + 0.3 × (peak − B0) | Auto after the usual hold (`voc_clear`) |
+| V2 | the purifier's light sensor reads dark (≤ 10; continues if the light comes on) and VOC ≥ 150 and VOC − B ≥ 80 for 2 readings (bedrooms 22–07: ≥ 200 and ≥ 120) | Medium; B0 frozen, peak tracked (`voc_burst`) |
+| V3 | VOC < max(120, B0 + 30), or VOC < B0 + 0.3 × (peak − B0) | Auto after the usual hold, regardless of the outdoor PM2.5 gate (`voc_clear`) |
 | V4 | not cleared after 45 min | Auto; advice `air_room` (or `range_hood` with PM2.5 ≥ 15, `keep_closed` with outdoor PM2.5 ≥ 15); no new burst for 60 min (`voc_vent`) |
-| D | dark (purifier light sensor ≤ 10) and Winix odor ≥ Fair; darkness needed to start, not to continue | Medium until Good (`odor_clear`), at most 45 min then a 60 min pause (`odor_cap`) |
 | V6 | CO₂ ≥ 1000 ppm for 10 min with VOC ≥ 150 | advice only (`air_room` / `keep_closed`) |
 
-Per-room settings: Settings → Air control → **Configure** (VOC burst: default every room, starting only in the
-dark unless a room is ticked for daylight too; smell in a dark room: default rooms that aren't bedrooms). Dark-only
-by default (owner, 2026-12-02): the problem to solve is Winix dropping to its sleep airflow in the dark; in daylight
-Winix's own Auto stays in charge. The plan sensor shows `floor` ("medium" while a floor holds the room, including
-the hold before stepping down), `floor_reason`, `floor_end`, `voc_base`, `voc_warming`, `advice`, so automations can
-act on `floor` without knowing room names. Sensors are found by naming convention (`..._voc_index`,
-`..._carbon_dioxide`, `sensor.winix_<room>_air_quality`, `..._ambient_brightness`).
+Per-room settings: Settings → Air control → **Configure**: which rooms use it (default: all) and which may also start
+it in daylight (default: none). The plan sensor shows `floor` ("medium" while the rule holds the room, including the
+hold before stepping down), `floor_reason`, `floor_end`, `voc_base`, `voc_warming`, `advice`, so automations can act
+on `floor` without knowing room names. v0.3–v0.5 also had a "smell in a dark room" rule on Winix's own (cloud) odor
+sensor; v0.6 removed it: one rule, on local readings.

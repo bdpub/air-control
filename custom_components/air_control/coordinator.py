@@ -46,9 +46,9 @@ class RoomConf:
     pm25: str
     log: str | None = None
     bedroom: bool = False
-    # smell-in-a-dark-room inputs; when not set, found by naming convention (see _related)
+    # VOC burst inputs; when not set, found by naming convention (see _related)
     voc: str | None = None
-    odor: str | None = None
+    odor: str | None = None  # unused since v0.6 (kept so older saved set-ups still load)
     light: str | None = None
     co2: str | None = None
 
@@ -118,8 +118,8 @@ def _dec_state(cls, d: dict[str, Any]):
 
 
 def _related(hass: HomeAssistant, conf: RoomConf) -> RoomConf:
-    """Fill in the VOC, odor and light sensors from naming conventions when set-up didn't name them:
-    sensor.airgradient_<room>_pm2_5 -> ..._voc_index; fan.winix_<room> -> sensor.winix_<room>_air_quality /
+    """Fill in the VOC, light and CO₂ sensors from naming conventions when set-up didn't name them:
+    sensor.airgradient_<room>_pm2_5 -> ..._voc_index / ..._carbon_dioxide; fan.winix_<room> -> sensor.winix_<room>
     _ambient_brightness. Only entities that exist are used."""
     def pick(current: str | None, guess: str) -> str | None:
         if current:
@@ -131,7 +131,6 @@ def _related(hass: HomeAssistant, conf: RoomConf) -> RoomConf:
         **{
             **conf.__dict__,
             "voc": pick(conf.voc, conf.pm25.replace("_pm2_5", "_voc_index")),
-            "odor": pick(conf.odor, f"sensor.{base}_air_quality"),
             "light": pick(conf.light, f"sensor.{base}_ambient_brightness"),
             "co2": pick(conf.co2, conf.pm25.replace("_pm2_5", "_carbon_dioxide")),
         }
@@ -146,9 +145,7 @@ class AirControl:
         self.mode: str = entry.data.get("mode", "shadow")
         self.outdoor: str | None = entry.data.get("outdoor_pm25")
         self.rooms: dict[str, Room] = {r["fan"]: Room(RoomConf(**r)) for r in entry.data.get("rooms", [])}
-        # per-room rules (Settings → Air control → Configure). Defaults: VOC bursts everywhere; smell in a dark room
-        # outside bedrooms
-        self.smell_rooms: set[str] = set(entry.options.get("smell_rooms", [f for f, r in self.rooms.items() if not r.conf.bedroom]))
+        # per-room rules (Settings → Air control → Configure). Default: VOC bursts in every room
         self.voc_rooms: set[str] = set(entry.options.get("voc_rooms", list(self.rooms)))
         # VOC bursts start only in the dark, except in rooms listed here (daylight too)
         self.voc_day_rooms: set[str] = set(entry.options.get("voc_day_rooms", []))
@@ -197,7 +194,7 @@ class AirControl:
         def _go(_hass: HomeAssistant | None = None) -> None:
             for r in self.rooms.values():
                 r.conf = _related(self.hass, r.conf)
-            watched = [e for r in self.rooms.values() for e in (r.conf.pm25, r.conf.fan, r.conf.voc, r.conf.odor, r.conf.light, r.conf.co2) if e]
+            watched = [e for r in self.rooms.values() for e in (r.conf.pm25, r.conf.fan, r.conf.voc, r.conf.light, r.conf.co2) if e]
             watched += [self.outdoor] if self.outdoor else []
             self._unsubs.append(async_track_state_change_event(self.hass, watched, self._on_change))
             self._unsubs.append(async_track_time_interval(self.hass, self._on_tick, timedelta(seconds=60)))
@@ -216,7 +213,7 @@ class AirControl:
     def _on_change(self, event: Event) -> None:
         eid = event.data["entity_id"]
         for room in self.rooms.values():
-            if eid in (room.conf.pm25, room.conf.fan, room.conf.voc, room.conf.odor, room.conf.light) or eid == self.outdoor:
+            if eid in (room.conf.pm25, room.conf.fan, room.conf.voc, room.conf.light, room.conf.co2) or eid == self.outdoor:
                 self.hass.async_create_task(self._evaluate(room))
 
     @callback
@@ -239,9 +236,7 @@ class AirControl:
             fan_off_age_s=(now - fan.last_changed).total_seconds() if available and not on else 0,
             fan_speed=None,  # shadow: the plan evolves on its own; the real speed is set by the existing automation
             voc=_fresh(self.hass.states.get(room.conf.voc) if room.conf.voc else None, now, self.cfg.sensor_stale_s),
-            odor=_int(_fresh(self.hass.states.get(room.conf.odor) if room.conf.odor else None, now, self.cfg.sensor_stale_s)),
             brightness=_fresh(self.hass.states.get(room.conf.light) if room.conf.light else None, now, 3600),
-            smell_rule=room.conf.fan in self.smell_rooms,
             voc_rule=room.conf.fan in self.voc_rooms,
             voc_dark_only=room.conf.fan not in self.voc_day_rooms,
             voc_base=voc_baseline(room.voc_samples, now),

@@ -30,9 +30,7 @@ class RoomObs:
     fan_off_age_s: float = 0  # how long it has been off (when fan_on is False)
     fan_speed: Speed | None = None  # what the purifier reports (AUTO when in its own Auto mode)
     voc: float | None = None  # VOC index in the room (AirGradient), None if unknown
-    odor: int | None = None  # the purifier's own odor sensor: 1 Good, 2 Fair, 3 Poor; None if unknown
     brightness: float | None = None  # the purifier's light sensor; None if unknown
-    smell_rule: bool = False  # this room uses "smell in a dark room" (per-room setting)
     voc_rule: bool = False  # this room uses "VOC burst" (per-room setting)
     voc_dark_only: bool = False  # ... and a burst may only START in the dark (Winix drops to sleep airflow then)
     voc_base: float | None = None  # the room's recent VOC baseline (floors.baseline), None until known
@@ -59,12 +57,8 @@ class RoomState:
     below_since: datetime | None = None  # the reading has been below the current speed's exit since
     last_cmd_at: datetime | None = None
     fresh: bool = True  # no history yet (first run, or after a restart with stale state)
-    entered_for: str = ""  # why the current speed was chosen ("odor" / "voc": the step-down says what cleared)
-    floor_end: str = ""  # why the last floor ended: voc_clear, voc_vent, odor_clear, odor_cap
-    # smell in a dark room (floors.dark_odor)
-    odor: bool = False
-    odor_started_at: datetime | None = None
-    odor_quiet_at: datetime | None = None
+    entered_for: str = ""  # why the current speed was chosen ("voc": the step-down says the VOC cleared)
+    floor_end: str = ""  # why the last floor ended: voc_clear, voc_vent
     # VOC burst (floors.voc_burst)
     voc_on: bool = False
     voc_b0: float | None = None
@@ -92,7 +86,7 @@ class RoomState:
 
 @dataclass(frozen=True)
 class Reason:
-    code: str  # e.g. "raise", "step_down", "night_cap", "sensor_offline", "voc_burst", "voc_clear", "odor"
+    code: str  # e.g. "raise", "step_down", "night_cap", "sensor_offline", "voc_burst", "voc_clear", "voc_vent"
     value: float | None = None
     limit: Level | None = None
     base: float | None = None  # VOC burst: the baseline it rose from

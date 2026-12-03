@@ -7,9 +7,8 @@ every 15 minutes and on start, applies the decision, and persists the state. Rul
 1. room sensor unknown or stale -> back to Winix Auto (fail toward quiet and safe)
 2. PM2.5 alert active (1-hour mean, see alerts.py) -> Turbo at once, no step-down while it lasts
 3. target band from the 1-minute reading: Medium >= 15, High >= 25, Turbo >= 37.5
-3b. floors (floors.py): at least Medium for a VOC burst (every room where it's on) or a smell in a dark room (Winix
-   odor >= Fair; rooms where it's on); each at most 45 min; a floor-entered Medium returns to Auto regardless of the
-   outdoor gate (it was never about particles)
+3b. floor (floors.py): at least Medium for a VOC burst (rooms where it's on; by default starting only in the dark),
+   at most 45 min; a VOC-entered Medium returns to Auto regardless of the outdoor gate (it was never about particles)
 4. bedroom at night: High capped to Medium (Turbo stays allowed for spikes)
 5. target above current for raise_after_s -> raise at once (may skip speeds)
 6. reading below the current speed's exit (Turbo 25, High 15, Medium 10) for the hold
@@ -24,7 +23,7 @@ from dataclasses import replace
 from datetime import datetime, time
 
 from .levels import DEFAULT, Config, Level
-from .floors import FLOORS, FloorConfig, co2_advice, dark_odor, voc_burst
+from .floors import FLOORS, FloorConfig, co2_advice, voc_burst
 from .model import Decision, Reason, RoomState, Snapshot, Speed
 
 _ENTRY = {Speed.MEDIUM: "medium", Speed.HIGH: "high", Speed.TURBO: "turbo"}
@@ -106,13 +105,12 @@ def decide(snap: Snapshot, state: RoomState, cfg: Config = DEFAULT, fl: FloorCon
 
     # 2-4. the target
     target = Speed.TURBO if snap.alert_active else _cap(band(pm, cfg), snap, cfg)
-    # 3b. floors: a VOC burst or a smell in a dark room ask for at least Medium (never more)
+    # 3b. floor: a VOC burst asks for at least Medium (never more)
     state, voc_end = voc_burst(snap, state, is_night(now, cfg), fl)
-    state, odor_end = dark_odor(snap, state, fl)
     state = co2_advice(snap, state, fl)
-    if voc_end or odor_end:
-        state = replace(state, floor_end=voc_end or odor_end)
-    floor_why = "voc" if state.voc_on else "odor" if state.odor else ""
+    if voc_end:
+        state = replace(state, floor_end=voc_end)
+    floor_why = "voc" if state.voc_on else ""
     floor = Speed.MEDIUM if floor_why else Speed.AUTO
     floor_raise = floor > target
     if floor_why and current == floor and target < floor:
@@ -134,7 +132,7 @@ def decide(snap: Snapshot, state: RoomState, cfg: Config = DEFAULT, fl: FloorCon
         if snap.alert_active:
             return Decision(Speed.TURBO, Reason("alert", pm)), state.at(Speed.TURBO, now)
         if floor_raise:
-            why = Reason("voc_burst", snap.room.voc, None, state.voc_b0) if floor_why == "voc" else Reason("odor", float(snap.room.odor or 0))
+            why = Reason("voc_burst", snap.room.voc, None, state.voc_b0)
         else:
             why = Reason("raise", pm, entry_level(target, cfg))
         tag = floor_why if floor_raise else ""
@@ -155,8 +153,8 @@ def decide(snap: Snapshot, state: RoomState, cfg: Config = DEFAULT, fl: FloorCon
             return None, replace(state, below_since=below_since)
         nxt = Speed.MEDIUM if current == Speed.TURBO and _quiet(snap, cfg) else Speed(current - 1)
         if nxt == Speed.AUTO:
-            if state.entered_for in ("voc", "odor"):  # the floor ended (PM2.5 never asked for Medium): no outdoor gate
-                end = state.floor_end or ("voc_clear" if state.entered_for == "voc" else "odor_clear")
+            if state.entered_for == "voc":  # the floor ended (PM2.5 never asked for Medium): no outdoor gate
+                end = state.floor_end or "voc_clear"
                 return Decision(Speed.AUTO, Reason(end, snap.room.voc)), state.at(Speed.AUTO, now)
             ok, gate = _gate(snap, cfg)
             if not ok:

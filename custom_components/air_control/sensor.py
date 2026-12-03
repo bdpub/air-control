@@ -47,12 +47,8 @@ class PlanSensor(SensorEntity):
 
     def _floor(self) -> str:
         st = self._room.state
-        if st.voc_on:
+        if st.voc_on or (st.speed == Speed.MEDIUM and st.entered_for == "voc"):  # incl. the hold before stepping down
             return "voc_burst"
-        if st.odor:
-            return "odor"
-        if st.speed == Speed.MEDIUM and st.entered_for in ("voc", "odor"):
-            return "voc_burst" if st.entered_for == "voc" else "odor"  # the hold before stepping down
         return ""
 
     @property
@@ -77,17 +73,15 @@ class PlanSensor(SensorEntity):
             "activity_log": r.conf.log,
             "outdoor_pm25": self._coord.outdoor,
             "voc_sensor": r.conf.voc,
-            "odor_sensor": r.conf.odor,
             "light_sensor": r.conf.light,
-            # floors (floors.py): automations act on `floor` ("medium" while a VOC burst or a smell in the dark holds
-            # this room at Medium, including the step-down hold; None otherwise), `floor_reason` while on, `floor_end`
-            # after (voc_clear | voc_vent | odor_clear | odor_cap), `voc`/`voc_base` for the log, and `advice`
+            # the floor (floors.py): automations act on `floor` ("medium" while a VOC burst holds this room at Medium,
+            # including the step-down hold; None otherwise), `floor_reason` while on, `floor_end` after
+            # (voc_clear | voc_vent), `voc_base` for the log, and `advice`
             "floor": "medium" if self._floor() else None,
             "floor_reason": self._floor() or None,
             "floor_end": r.state.floor_end or None,
             "voc_rule": r.conf.fan in self._coord.voc_rooms,
             "voc_dark_only": r.conf.fan not in self._coord.voc_day_rooms,
-            "smell_rule": r.conf.fan in self._coord.smell_rooms,
             "voc_base": round(r.voc_samples and _base(r) or 0) or None,
             "voc_warming": bool(r.voc_warm_until and r.voc_warm_until > dt_util.now()),
             "advice": r.state.advice or None,

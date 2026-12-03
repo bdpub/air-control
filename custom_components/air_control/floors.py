@@ -1,12 +1,10 @@
-"""Floors under the PM2.5 ladder: reasons to run at least Medium that aren't particles. Pure: no clock, no I/O.
+"""A floor under the PM2.5 ladder: a reason to run at least Medium that isn't particles. Pure: no clock, no I/O.
 
 From the indoor-air review of 2026-12-02 (research/voc-review in the owner's home-assistant repo):
 - **VOC burst** (rooms where it's on; by default only starting in the dark, owner 2026-12-02: the problem to solve
   is Winix dropping to sleep airflow in the dark): a sharp rise above the room's own recent baseline asks for Medium, never more (a thin
   carbon pre-filter adds little; High/Turbo cost noise and carbon). Ends when the excess has mostly decayed, or after
   45 min, when it hands over to ventilation advice and pauses for an hour.
-- **Smell in a dark room** (rooms where it's turned on): Winix Auto sits at its sleep airflow in the dark even when
-  its own odor sensor says Fair. Winix odor >= Fair in the dark asks for Medium until Good, at most 45 min.
 - **Ventilation advice** (no speed change): after a capped burst, or CO₂ >= 1000 ppm for 10 min with VOC >= 150
   (people in a closed room; the purifier can't help). air_room when outdoor PM2.5 is clean, else keep_closed;
   range_hood when the burst came with PM2.5 >= 15 (cooking).
@@ -46,9 +44,8 @@ class FloorConfig:
     min_samples: int = 20
     gap_s: float = 5 * 60
     warmup_s: float = 45 * 60
-    # smell in a dark room
-    dark_max: float = 10  # the purifier's light sensor: lit ~25-30, dark 1-3
-    odor_cap_s: float = 45 * 60
+    # dark-only rooms: a burst starts only when the purifier's light sensor reads dark (lit ~25-30, dark 1-3)
+    dark_max: float = 10
     # V6
     co2_high: float = 1000  # Health Canada residential 24 h guideline; UBA: below 1000 harmless
     co2_for_s: float = 10 * 60
@@ -121,27 +118,6 @@ def voc_burst(snap: Snapshot, st: RoomState, night: bool, cfg: FloorConfig = FLO
     if (now - since).total_seconds() < cfg.confirm_s:
         return replace(st, voc_above_since=since), ""
     return replace(st, voc_on=True, voc_b0=b, voc_peak=v, voc_started_at=now, voc_above_since=None), ""
-
-
-def dark_odor(snap: Snapshot, st: RoomState, cfg: FloorConfig = FLOORS) -> tuple[RoomState, str]:
-    """Smell in a dark room: Winix odor >= Fair while dark (darkness needed to start, not to continue), until Good,
-    at most odor_cap_s, then a pause. Returns (state, ended): "", "odor_clear" or "odor_cap"."""
-    r, now = snap.room, snap.now
-    if not r.smell_rule or r.odor is None:
-        return replace(st, odor=False), ("odor_clear" if st.odor else "")
-    if st.odor:
-        if r.odor <= 1:
-            return replace(st, odor=False), "odor_clear"
-        if st.odor_started_at and (now - st.odor_started_at).total_seconds() >= cfg.odor_cap_s:
-            quiet = now + timedelta(seconds=cfg.cooldown_s)
-            return replace(st, odor=False, odor_quiet_at=quiet), "odor_cap"
-        return st, ""
-    if st.odor_quiet_at and now < st.odor_quiet_at:
-        return st, ""
-    dark = r.brightness is not None and r.brightness <= cfg.dark_max
-    if r.odor >= 2 and dark:
-        return replace(st, odor=True, odor_started_at=now), ""
-    return st, ""
 
 
 def co2_advice(snap: Snapshot, st: RoomState, cfg: FloorConfig = FLOORS) -> RoomState:

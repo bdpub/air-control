@@ -6,7 +6,7 @@ The dashboard card (home-glass-card) words every entry; nothing here is a senten
   {"t":"plan","req":"notify","tier":"Very high","lvl":"critical","all":1,"pm":123.4,"avg":"1h",…}
 req: auto | medium | high | turbo | notify | clear ("on":1 = turn the purifier on too); a reason is a reading
 (pm, op ge|lt, lim, ref) or a code (why: night_cap | sensor_offline | fan_off | alert | normal | voc_burst (+ voc,
-base) | voc_clear | voc_vent (+ voc) | odor (+ odor) | odor_clear | odor_cap).
+base) | voc_clear | voc_vent (+ voc)).
 An input_text holds at most 255 characters, so every entry is checked against that limit.
 
 `why()` below is the one human sentence, for the plan sensor's attribute in Home Assistant (not for the log).
@@ -29,9 +29,6 @@ _WHY = {
     "sensor_offline": "room sensor offline",
     "fan_off": "was switched off; purifiers are kept on",
     "alert": "PM2.5 alert active (1-hour mean)",
-    "odor": "smell in a dark room",
-    "odor_clear": "smell cleared",
-    "odor_cap": "smell in a dark room: 45 min limit",
     "voc_burst": "VOC burst",
     "voc_clear": "VOC back to usual",
     "voc_vent": "VOC still high after 45 min: ventilate",
@@ -59,11 +56,7 @@ def reason_data(reason: Reason) -> dict:
             out["ref"] = reason.limit.ref
         return out
     out["why"] = reason.code
-    if reason.code in ("odor", "odor_cap"):  # the purifier's own odor reading (1 Good, 2 Fair, 3 Poor)
-        if reason.value:
-            out["odor"] = int(reason.value)
-        return out
-    if reason.code.startswith("voc") or reason.code == "odor_clear":  # the value is the VOC index, not PM2.5
+    if reason.code.startswith("voc"):  # the value is the VOC index, not PM2.5
         if reason.value is not None:
             out["voc"] = round(reason.value)
         if reason.base is not None:
