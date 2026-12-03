@@ -32,6 +32,8 @@ class PlanSensor(SensorEntity):
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = OPTIONS
     _attr_icon = "mdi:air-purifier"
+    # the baseline moves every minute; keep it out of the recorder (it's for the live view and the log entries)
+    _unrecorded_attributes = frozenset({"voc_base", "voc_warming"})
 
     def __init__(self, coord: AirControl, room: Room) -> None:
         self._coord, self._room = coord, room
@@ -43,6 +45,7 @@ class PlanSensor(SensorEntity):
 
     @callback
     def _updated(self) -> None:
+        # called after every evaluation; HA only records a new state when something shown actually changed
         self.async_write_ha_state()
 
     def _floor(self) -> str:

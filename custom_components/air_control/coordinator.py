@@ -283,10 +283,14 @@ class AirControl:
             self._record(room, decision, now)
             await self._log(room, plan_entry(decision, int(now.timestamp())), key=f"{decision.target}:{decision.reason.code}", now=now)
         self._store.async_delay_save(self._data, 10)
+        self._notify()  # every evaluation: the plan sensors show the current floor, baseline, warm-up and advice
 
     @callback
     def _record(self, room: Room, d: Decision, now: datetime) -> None:
         room.plan, room.reason, room.decided_at = d.target, d.reason, now
+
+    @callback
+    def _notify(self) -> None:
         for cb in list(self._listeners):
             cb()
 
