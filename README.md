@@ -118,7 +118,10 @@ few times a day in one bedroom only, and no CO₂ or NOx changes.
 _pm2_5` → `sensor.living_room_air_change`), named after the first room using it. State `none`, or the main reading
 changing now (`pm25` > `co2` > `nox` > `voc`). Attributes: `changes` (one per reading changing now: `reading`, `dir`
 "up", `from`, `from_at`, `now`, `peak`, `peak_at`, `also_in`: other rooms where the same reading changed within 15 min,
-`unit`), `room`, `monitor`. Recorded, so history shows when each change began and ended.
+`unit`), then, for 10 min after a rise ends by decaying, a recovery (`dir` "down", `from`: the peak, `now`: the
+reading at the end, `since`: when it ended, `rose_from`, `rose_at`, `unit`) so Home can say "back down to 160 since
+11:46"; the state stays `none` then (it names only rising readings). Recorded, so history shows when each change began
+and ended.
 
 **The log:** one entry per change, once, when it starts, in that room's activity log (`{"t":"obs","what":"voc","dir":
 "up","from":130,"to":402,"since":…,"also":["Living Room"],"at":…}`; `to` is the reading then; `also` only when another

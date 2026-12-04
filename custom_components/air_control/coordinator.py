@@ -26,7 +26,7 @@ from homeassistant.util import dt as dt_util
 
 from .alerts import PM25_TIERS, AlertState, active, evaluate
 from .changes import (
-    READINGS, Change, ReadingState, add_sample, add_voc_sample, also_in, back_to_normal, mark_down_logged, rounded,
+    READINGS, Change, ReadingState, add_sample, add_voc_sample, also_in, back_to_normal, mark_down_logged, recovery, rounded,
     state_from_dict,
     state_to_dict, step as change_step, unit_of as change_unit,
 )
@@ -322,8 +322,10 @@ class AirControl:
     def also_in(self, mon: Monitor, c: Change) -> list[str]:
         return also_in(c, [(m.room.conf.name, m.states[c.reading]) for m in self.monitors.values() if m is not mon])
 
-    def changes_of(self, mon: Monitor) -> list[dict[str, Any]]:
-        """The changes shown now at this monitor, main reading first (the change sensor's `changes` attribute)."""
+    def changes_of(self, mon: Monitor, now: datetime | None = None) -> list[dict[str, Any]]:
+        """The changes shown now at this monitor (the change sensor's `changes` attribute): rises, main reading first,
+        then recoveries (a rise that decayed within the last 10 min: from the peak, back down to `now` since the end)."""
+        now = now or dt_util.now()
         out = []
         for r in READINGS:
             st = mon.states[r]
@@ -334,6 +336,14 @@ class AirControl:
                 "reading": r, "dir": "up", "from": rounded(r, c.from_value), "from_at": c.from_at.isoformat(),
                 "now": rounded(r, c.now), "peak": rounded(r, c.peak), "peak_at": c.peak_at.isoformat(),
                 "also_in": self.also_in(mon, c), "unit": change_unit(r),
+            })
+        for r in READINGS:
+            if (c := recovery(mon.states[r], now)) is None:
+                continue
+            out.append({
+                "reading": r, "dir": "down", "from": rounded(r, c.peak), "now": rounded(r, c.now),
+                "since": c.ended_at.isoformat(), "rose_from": rounded(r, c.from_value), "rose_at": c.from_at.isoformat(),
+                "unit": change_unit(r),
             })
         return out
 

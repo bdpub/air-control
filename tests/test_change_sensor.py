@@ -5,11 +5,13 @@ and the "down" entry when it returns to normal (once; none when it is still high
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed, async_mock_service
 
 import custom_components.air_control  # noqa: F401 - this repo's custom_components, not the test package's (run alone)
+from homeassistant.util import dt as dt_util
 
 DOMAIN = "air_control"
 LR = {"name": "Living Room", "fan": "fan.winix_living_room", "pm25": "sensor.airgradient_living_room_pm2_5", "log": "input_text.winix_living_room_log", "bedroom": False}
@@ -90,9 +92,21 @@ async def test_change_sensor_and_one_obs_entry(hass, freezer):
     assert down["log"] == LR["log"]
     assert {k: down[k] for k in ("what", "dir", "from", "to", "since")} == {"what": "pm25", "dir": "down", "from": 30, "to": 2, "since": up["since"]}
     assert "also" not in down and down["at"] > up["at"]
-    await _reload(hass, entry)
+    # the sensor closes the loop: a recovery entry for 10 min after the end (the state stays none: nothing is rising)
+    (rec,) = hass.states.get("sensor.living_room_air_change").attributes["changes"]
+    assert {k: rec[k] for k in ("reading", "dir", "from", "now", "rose_from", "unit")} == {
+        "reading": "pm25", "dir": "down", "from": 30, "now": 2, "rose_from": 2, "unit": "µg/m³"}
+    ended = datetime.fromisoformat(rec["since"])
+    assert int(ended.timestamp()) == down["at"] and int(datetime.fromisoformat(rec["rose_at"]).timestamp()) == up["since"]
+    await _reload(hass, entry)  # a restart within the 10 min keeps it
     await _minutes(hass, freezer, 5, 2)
     assert len(_obs(calls)) == 2
+    assert dt_util.utcnow() - ended < timedelta(minutes=10)
+    assert [c["dir"] for c in hass.states.get("sensor.living_room_air_change").attributes["changes"]] == ["down"]
+    while dt_util.utcnow() - ended < timedelta(minutes=10):
+        await _minutes(hass, freezer, 1, 2)
+    st = hass.states.get("sensor.living_room_air_change")
+    assert st.state == "none" and st.attributes["changes"] == []
 
 
 async def test_still_high_at_sixty_minutes_writes_no_down_entry(hass, freezer):
@@ -109,6 +123,7 @@ async def test_still_high_at_sixty_minutes_writes_no_down_entry(hass, freezer):
     await _minutes(hass, freezer, 70, 30)  # stays high: ends at the 60-min cap, which isn't back to normal
     assert hass.states.get("sensor.living_room_air_change").state == "none"
     assert [e["dir"] for e in _obs(calls)] == ["up"]
+    assert hass.states.get("sensor.living_room_air_change").attributes["changes"] == []  # no recovery after a cap end
 
 
 async def _reload(hass, entry) -> None:

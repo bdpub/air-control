@@ -8,7 +8,8 @@ monitor and reading, one sample a minute:
   it was that low (so "since" is when the rise began, not the start of a flat window);
 - a change starts when the reading's condition has held for D consecutive minutes;
 - it is shown until the reading decays below from + 0.3 x (peak - from), or 60 min after it started, whichever first;
-  ending by decay is a return to normal (logged once, ISA-18.2 style); ending at 60 min while still high is not;
+  ending by decay is a return to normal (logged once, ISA-18.2 style, and shown as "back down" for 10 min); ending at
+  60 min while still high is not;
 - no second change for the same reading while one is shown, and the next one rises from a reading seen after it ended
   (not again from the low before it: that would be the same event's tail); none starts while the monitor's VOC is warming up (after
   a gap or a restart of the monitor, see floors.update_history), and a gap in a reading clears its history.
@@ -65,6 +66,7 @@ class ChangeConfig:
     decay: float = 0.3  # ends below from + decay x (peak - from)
     max_s: float = 60 * 60  # ... or this long after it started
     also_s: float = 15 * 60  # the same reading changed at another monitor within this time: "also in"
+    recovery_s: float = 10 * 60  # after a decay end, "back down" is shown this long (closes the loop on Home)
     keep_s: float = 35 * 60  # samples kept (the longest window plus the smoothing)
     gap_s: float = FLOORS.gap_s  # a gap this long clears a reading's history (VOC: also starts the warm-up)
 
@@ -171,6 +173,15 @@ def back_to_normal(st: ReadingState) -> Change | None:
     caller logs it and marks it with `mark_down_logged`."""
     c = st.change
     return c if c is not None and not st.active and c.ended_by == "decay" and not c.down_logged else None
+
+
+def recovery(st: ReadingState, now: datetime, cfg: ChangeConfig = CHANGES) -> Change | None:
+    """The change, while it is within 10 min of ending by decay (shown as "back down"); none after a cap or gap end,
+    and none once a new change of that reading has started (it replaces this one)."""
+    c = st.change
+    if c is None or st.active or c.ended_by != "decay" or c.ended_at is None:
+        return None
+    return c if (now - c.ended_at).total_seconds() < cfg.recovery_s else None
 
 
 def mark_down_logged(st: ReadingState) -> ReadingState:

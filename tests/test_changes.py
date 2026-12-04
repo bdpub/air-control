@@ -16,7 +16,7 @@ import pytest
 
 from custom_components.air_control.changes import (
     CHANGES, READINGS, Change, ReadingState, add_sample, add_voc_sample, also_in, back_to_normal, main_reading,
-    mark_down_logged, state_from_dict, state_to_dict, step,
+    mark_down_logged, recovery, state_from_dict, state_to_dict, step,
 )
 from custom_components.air_control.entries import MAX_LEN, obs_down_entry, obs_entry
 from tests.sim import TZ, at
@@ -301,6 +301,35 @@ def test_cap_end_writes_nothing():
     _, active, mon = one([{"voc": 450}] * 150)  # still high after 60 min: not back to normal
     assert mon.states["voc"].change.ended_by == "cap" and mon.downs == []
     assert not active[-1]["voc"]
+
+
+def test_recovery_shown_for_ten_minutes_after_a_decay_end():
+    _, _, mon = one([{"voc": v} for v in [500] * 15 + [100] * 3])
+    st = mon.states["voc"]
+    end = st.change.ended_at
+    assert end == at(14, 16) and recovery(st, end) == st.change and st.change.now == 100 and st.change.peak == 500
+    assert recovery(st, end + timedelta(minutes=9, seconds=59)) is not None
+    assert recovery(st, end + timedelta(minutes=10)) is None
+    # a restart within the window keeps it (the state is saved)
+    assert recovery(state_from_dict(json.loads(json.dumps(state_to_dict(st)))), end + timedelta(minutes=5)) is not None
+
+
+def test_no_recovery_after_a_cap_or_gap_end():
+    _, _, capped = one([{"voc": 450}] * 80)
+    assert capped.states["voc"].change.ended_by == "cap"
+    assert recovery(capped.states["voc"], capped.states["voc"].change.ended_at) is None
+    _, _, gap = one([{"pm25": 30}] * 10 + [{"pm25": None}] * 2, base={"voc": 100, "pm25": 2})
+    assert gap.states["pm25"].change.ended_by == "gap"
+    assert recovery(gap.states["pm25"], gap.states["pm25"].change.ended_at) is None
+
+
+def test_a_new_rise_during_the_window_replaces_the_recovery():
+    # PM2.5 2 -> 30, back to 2 (decayed at minute 11), up again at minute 13: within 10 min, so only the new rise
+    pm = [30] * 10 + [2] * 3 + [30] * 5
+    fired, _, mon = one([{"pm25": v} for v in pm], base={"voc": 100, "pm25": 2})
+    assert len(fired) == 2 and len(mon.downs) == 1
+    st = mon.states["pm25"]
+    assert st.active and recovery(st, at(14, 17)) is None and main_reading(mon.states) == "pm25"
 
 
 def test_gap_end_writes_nothing():
