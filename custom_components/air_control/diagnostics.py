@@ -27,4 +27,13 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
             }
             for fan, r in coord.rooms.items()
         },
+        "monitors": {
+            pm25: {
+                "room": m.room.conf.name,
+                "samples": {k: len(v) for k, v in m.samples.items()},
+                "voc_warm_until": str(m.voc_warm_until) if m.voc_warm_until else None,
+                "changes": coord.changes_of(m),
+            }
+            for pm25, m in coord.monitors.items()
+        },
     }

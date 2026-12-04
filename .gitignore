@@ -2,3 +2,6 @@
 __pycache__/
 .pytest_cache/
 *.pyc
+
+# real home data (minute readings): kept out of this public repo; see tests/test_changes.py
+tests/data/private/

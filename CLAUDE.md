@@ -1,7 +1,7 @@
 # air-control: working notes for Claude
 
 A Home Assistant custom integration (installed via the Marketplace): purifier speeds and air alerts. Decisions live
-in pure, tested modules (`levels`, `model`, `rules`, `floors`, `alerts`, `stats`, `entries`); `coordinator`,
+in pure, tested modules (`levels`, `model`, `rules`, `floors`, `changes`, `alerts`, `stats`, `entries`); `coordinator`,
 `sensor`, `config_flow` are the thin HA glue. Tests: `scripts/test.sh` (Docker, Python 3.14; they must pass before
 any release). Releases follow the shared release flow: betas while iterating (`manifest.json`
 `X.Y.Z-beta.N`, tag `vX.Y.Z-beta.N`, `gh release create … --prerelease`), the official `vX.Y.Z` when the owner says

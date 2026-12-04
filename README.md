@@ -29,9 +29,10 @@ but **never sends a command**: the existing automations stay in charge. Active m
 | `rules.py` | `decide(snapshot, state, cfg)`: what speed a room's purifier should run at |
 | `alerts.py` | `evaluate(value, now, state, tiers)`: whether and how to notify; PM2.5 and CO₂ tiers |
 | `stats.py` | time-weighted mean (the 1-hour PM2.5 mean for alerts) |
-| `entries.py` | decisions → append-only log entries of codes and numbers (`{"t":"plan","req":"turbo","pm":105,…}`, ≤ 255 characters; the dashboard card words them) |
+| `changes.py` | air changes: a reading that has just risen sharply at a monitor (VOC, PM2.5, CO₂, NOx) |
+| `entries.py` | decisions and observations → append-only log entries of codes and numbers (`{"t":"plan","req":"turbo","pm":105,…}`, `{"t":"obs","what":"voc",…}`, ≤ 255 characters; the dashboard card words them) |
 | `coordinator.py` | the only module with timing and I/O: observe, call `rules`/`alerts`, record (shadow) |
-| `sensor.py`, `config_flow.py` | the plan sensors; set-up in the UI |
+| `sensor.py`, `config_flow.py` | the plan and air change sensors; set-up in the UI |
 
 ## The speed rules (`rules.py`, first match wins)
 | # | Condition | Result |
@@ -90,3 +91,38 @@ room's PM2.5 sensor (its VOC and CO₂ then come from that monitor; the dark che
 hold before stepping down), `floor_reason`, `floor_end`, `voc_base`, `voc_warming`, `advice`, so automations can act
 on `floor` without knowing room names. v0.3–v0.5 also had a "smell in a dark room" rule on Winix's own (cloud) odor
 sensor; v0.6 removed it: one rule, on local readings.
+
+### Air changes (v0.9.0)
+**The problem:** a sharp rise (2026-12-04: Bedroom VOC 130 → 485 from 10:54, the Living Room a few minutes later) was
+invisible on Home and in 24-hour charts. **What it does:** once a minute, each monitor (each distinct PM2.5 sensor; a
+room sharing another room's monitor, like a kitchen, uses that one) is checked for a reading that has just risen
+sharply. Observation only: nothing changes a purifier. From the analytics review of 2026-12-04 (`changes.py`;
+`tests/test_changes.py`: table tests per rule and synthetic events; replays of real minute data run only where that
+private file is present, in the git-ignored `tests/data/private/`, and are skipped otherwise).
+
+| Reading | Window W | Condition | Held D |
+|---|---|---|---|
+| VOC index | 30 min | rise ≥ 150 points and now ≥ 300 | 10 min |
+| PM2.5 | 20 min | rise ≥ 10 µg/m³, now ≥ 10 and now ≥ 2 × before | 3 min |
+| CO₂ | 30 min | rise ≥ 300 ppm | 5 min |
+| NOx index | 20 min | now ≥ 10 | 3 min |
+
+Rises only. *Now* is the median of the last 3 minute readings; *before* (`from`) is the lowest of those in the window
+(and `from_at` the last time it was that low). A change is shown until the reading falls below from + 0.3 × (peak −
+from), or for 60 min, whichever comes first; the next one for that reading rises from a value seen after it ended.
+None starts while the monitor's VOC is warming up (45 min after a gap or a restart, as for VOC bursts), and a gap of 5
+min or more in a reading starts its window over. Over Nov 30 – Dec 4 this found VOC about once a room a day, PM2.5 a
+few times a day in one bedroom only, and no CO₂ or NOx changes.
+
+**The sensor:** `sensor.<monitor>_air_change` per monitor (from the PM2.5 sensor's id: `sensor.airgradient_living_room
+_pm2_5` → `sensor.living_room_air_change`), named after the first room using it. State `none`, or the main reading
+changing now (`pm25` > `co2` > `nox` > `voc`). Attributes: `changes` (one per reading changing now: `reading`, `dir`
+"up", `from`, `from_at`, `now`, `peak`, `peak_at`, `also_in`: other rooms where the same reading changed within 15 min,
+`unit`), `room`, `monitor`. Recorded, so history shows when each change began and ended.
+
+**The log:** one entry per change, once, when it starts, in that room's activity log (`{"t":"obs","what":"voc","dir":
+"up","from":130,"to":402,"since":…,"also":["Living Room"],"at":…}`; `to` is the reading then; `also` only when another
+room changed first or at the same time). Entries are never rewritten: the second room's entry names the first.
+When the change ends by decaying, one more entry says it is back to normal (ISA-18.2 style: `{"t":"obs","what":"voc",
+"dir":"down","from":<peak>,"to":<now>,"since":<the rise's since>,"at":…}`), once, also across restarts. A change still
+high at 60 min writes nothing more: it isn't back to normal, and the level's own caution or alert takes over.

@@ -7,6 +7,15 @@ The dashboard card (home-glass-card) words every entry; nothing here is a senten
 req: auto | medium | high | turbo | notify | clear ("on":1 = turn the purifier on too); a reason is a reading
 (pm, op ge|lt, lim, ref) or a code (why: night_cap | sensor_offline | fan_off | alert | normal | voc_burst (+ voc,
 base) | voc_clear | voc_vent (+ voc)).
+An observed air change (changes.py), written once, when it starts:
+  {"t":"obs","what":"voc","dir":"up","from":130,"to":402,"since":…,"also":["Living Room"],"at":…}
+what: pm25 | co2 | nox | voc; from: the lowest reading in the window before it (VOC, CO₂, NOx whole numbers, PM2.5
+one decimal), since: when that was; to: the reading when the change started; also: rooms where the same reading
+changed within 15 min (left out when none); at: when the change started (epoch seconds). Entries are never rewritten:
+a room that changes later carries the earlier room in its `also`.
+Back to normal, once, when a change ends by decaying (not when it is still high at 60 min: no entry then):
+  {"t":"obs","what":"voc","dir":"down","from":485,"to":190,"since":…,"at":…}
+from: the peak; to: the reading then; since: the rise's `since` (the entry it closes); at: when it ended.
 An input_text holds at most 255 characters, so every entry is checked against that limit.
 
 `why()` below is the one human sentence, for the plan sensor's attribute in Home Assistant (not for the log).
@@ -17,6 +26,7 @@ from __future__ import annotations
 import json
 
 from .alerts import Clear, Notify
+from .changes import Change, rounded
 from .model import Decision, Reason, Speed
 
 MAX_LEN = 255
@@ -95,3 +105,27 @@ def alert_plan_entry(action: Notify | Clear, mean_1h: float | None, at: int, mod
             e.update({"pm": round(mean_1h, 1), "avg": "1h"})
     e.update({"by": BY, "mode": mode, "at": at})
     return _dump(e)
+
+
+def obs_down_entry(c: Change, at: int) -> str:
+    """Back to normal, once, when a change ends by decaying: from the peak to the reading now, `since` the rise's
+    `from` (the entry it closes); `at` when it ended."""
+    e = {"t": "obs", "what": c.reading, "dir": "down", "from": rounded(c.reading, c.peak), "to": rounded(c.reading, c.now),
+         "since": int(c.from_at.timestamp()), "at": at}
+    return json.dumps(e, ensure_ascii=False, separators=(",", ":"))
+
+
+def obs_entry(c: Change, also: list[str], at: int) -> str:
+    """An air change, once, when it starts (see the module docstring)."""
+    e: dict = {
+        "t": "obs", "what": c.reading, "dir": "up", "from": rounded(c.reading, c.from_value),
+        "to": rounded(c.reading, c.now), "since": int(c.from_at.timestamp()),
+    }
+    if also:
+        e["also"] = list(also)
+    e["at"] = at
+    s = json.dumps(e, ensure_ascii=False, separators=(",", ":"))
+    if len(s) > MAX_LEN:  # many rooms with long names: keep the change, drop the list
+        e.pop("also", None)
+        s = json.dumps(e, ensure_ascii=False, separators=(",", ":"))
+    return s

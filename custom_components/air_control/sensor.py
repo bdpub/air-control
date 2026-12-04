@@ -1,4 +1,5 @@
-"""One plan sensor per room: what air control would set the purifier to, and why (shadow mode)."""
+"""One plan sensor per room: what air control would set the purifier to, and why (shadow mode). One air change sensor
+per monitor: what has just risen there (changes.py)."""
 
 from __future__ import annotations
 
@@ -8,7 +9,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .alerts import PM25_TIERS
-from .coordinator import AirControl, Room
+from .changes import NONE, READINGS, main_reading
+from .coordinator import AirControl, Monitor, Room
 from homeassistant.util import dt as dt_util
 
 from .entries import SPEED_NAME, why
@@ -26,6 +28,7 @@ OPTIONS = list(SPEED_NAME.values())
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEntitiesCallback) -> None:
     coord: AirControl = entry.runtime_data
     add(PlanSensor(coord, room) for room in coord.rooms.values())
+    add(ChangeSensor(coord, mon) for mon in coord.monitors.values())
 
 
 class PlanSensor(SensorEntity):
@@ -91,3 +94,34 @@ class PlanSensor(SensorEntity):
             "advice": advice_of(r.state) or None,
             "co2_sensor": r.conf.co2,
         }
+
+
+class ChangeSensor(SensorEntity):
+    """sensor.<monitor>_air_change: `none`, or the main reading that has just risen (pm25 > co2 > nox > voc); the
+    `changes` attribute has each one as data (from, since, now, peak, other rooms); the card words them. Recorded."""
+
+    _attr_should_poll = False
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = [NONE, *READINGS]
+    _attr_icon = "mdi:chart-line-variant"
+
+    def __init__(self, coord: AirControl, mon: Monitor) -> None:
+        self._coord, self._mon = coord, mon
+        self._attr_unique_id = f"{coord.entry.entry_id}_{mon.pm25}_air_change"
+        self._attr_name = f"{mon.room.conf.name} air change"
+        self.entity_id = f"sensor.{mon.slug}_air_change"
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(self._coord.add_listener(self._updated))
+
+    @callback
+    def _updated(self) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self) -> str:
+        return main_reading(self._mon.states)
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return {"changes": self._coord.changes_of(self._mon), "room": self._mon.room.conf.name, "monitor": self._mon.pm25}

@@ -2,7 +2,9 @@
 
 Shadow mode: the plan evolves on its own (the purifier's real speed is not fed back, since the existing automation
 is still in charge) and nothing is sent to a purifier. Each decision updates the room's plan sensor and appends a
-"plan" entry to the room's activity log. PM2.5 alerts are evaluated on the rolling 1-hour mean of readings this
+"plan" entry to the room's activity log. Once a minute each monitor (a distinct PM2.5 sensor; rooms may share one) is
+sampled for air changes (changes.py): its change sensor shows them and each one appends an "obs" entry, once, to the log
+of the first room using that monitor (and a "down" one when it returns to normal). PM2.5 alerts are evaluated on the rolling 1-hour mean of readings this
 integration has collected (persisted across restarts); until it has ~50 minutes of readings it does not evaluate them.
 """
 
@@ -23,8 +25,13 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .alerts import PM25_TIERS, AlertState, active, evaluate
+from .changes import (
+    READINGS, Change, ReadingState, add_sample, add_voc_sample, also_in, back_to_normal, mark_down_logged, rounded,
+    state_from_dict,
+    state_to_dict, step as change_step, unit_of as change_unit,
+)
 from .floors import baseline as voc_baseline, update_history
-from .entries import alert_plan_entry, plan_entry
+from .entries import alert_plan_entry, obs_down_entry, obs_entry, plan_entry
 from .levels import DEFAULT, Config
 from .model import Decision, Reason, RoomObs, RoomState, Snapshot, Speed
 from .rules import decide
@@ -51,6 +58,7 @@ class RoomConf:
     odor: str | None = None  # unused since v0.6 (kept so older saved set-ups still load)
     light: str | None = None
     co2: str | None = None
+    nox: str | None = None
 
 
 @dataclass
@@ -66,6 +74,33 @@ class Room:
     decided_at: datetime | None = None
     last_logged: tuple[str, datetime] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass
+class Monitor:
+    """One air monitor (a distinct PM2.5 sensor) and its air changes; named after the first room that uses it."""
+
+    room: Room
+    samples: dict[str, list[tuple[datetime, float]]] = field(default_factory=lambda: {r: [] for r in READINGS})
+    states: dict[str, ReadingState] = field(default_factory=lambda: {r: ReadingState() for r in READINGS})
+    voc_warm_until: datetime | None = None
+    sampled_at: datetime | None = None
+
+    @property
+    def pm25(self) -> str:
+        return self.room.conf.pm25
+
+    @property
+    def slug(self) -> str:
+        """sensor.airgradient_living_room_pm2_5 -> living_room"""
+        s = self.pm25.split(".", 1)[-1]
+        for suffix in ("_pm2_5", "_pm25"):
+            s = s.removesuffix(suffix)
+        return s.removeprefix("airgradient_")
+
+    def entity(self, reading: str) -> str | None:
+        c = self.room.conf
+        return {"pm25": c.pm25, "voc": c.voc, "co2": c.co2, "nox": c.nox}[reading]
 
 
 def _float(st: State | None) -> float | None:
@@ -119,7 +154,7 @@ def _dec_state(cls, d: dict[str, Any]):
 
 def _related(hass: HomeAssistant, conf: RoomConf) -> RoomConf:
     """Fill in the VOC, light and CO₂ sensors from naming conventions when set-up didn't name them:
-    sensor.airgradient_<room>_pm2_5 -> ..._voc_index / ..._carbon_dioxide; fan.winix_<room> -> sensor.winix_<room>
+    sensor.airgradient_<room>_pm2_5 -> ..._voc_index / ..._carbon_dioxide / ..._nox_index; fan.winix_<room> -> sensor.winix_<room>
     _ambient_brightness. Only entities that exist are used."""
     def pick(current: str | None, guess: str) -> str | None:
         if current:
@@ -133,6 +168,7 @@ def _related(hass: HomeAssistant, conf: RoomConf) -> RoomConf:
             "voc": pick(conf.voc, conf.pm25.replace("_pm2_5", "_voc_index")),
             "light": pick(conf.light, f"sensor.{base}_ambient_brightness"),
             "co2": pick(conf.co2, conf.pm25.replace("_pm2_5", "_carbon_dioxide")),
+            "nox": pick(conf.nox, conf.pm25.replace("_pm2_5", "_nox_index")),
         }
     )
 
@@ -145,6 +181,10 @@ class AirControl:
         self.mode: str = entry.data.get("mode", "shadow")
         self.outdoor: str | None = entry.data.get("outdoor_pm25")
         self.rooms: dict[str, Room] = {r["fan"]: Room(RoomConf(**r)) for r in entry.data.get("rooms", [])}
+        self.monitors: dict[str, Monitor] = {}  # by PM2.5 sensor, in set-up order
+        for room in self.rooms.values():
+            self.monitors.setdefault(room.conf.pm25, Monitor(room))
+        self._monitor_lock = asyncio.Lock()
         # per-room rules (Settings → Air control → Configure). Default: VOC bursts in every room
         self.voc_rooms: set[str] = set(entry.options.get("voc_rooms", list(self.rooms)))
         # VOC bursts start only in the dark, except in rooms listed here (daylight too)
@@ -172,6 +212,18 @@ class AirControl:
                     room.plan = room.state.speed
             except (TypeError, ValueError) as err:  # never let a bad file stop the integration
                 _LOGGER.warning("Ignoring saved state for %s: %s", fan, err)
+        for pm25, d in (data.get("monitors") or {}).items():
+            mon = self.monitors.get(pm25)
+            if mon is None:
+                continue
+            try:  # samples and changes are kept: a gap since (Home Assistant was down) clears them on the next sample
+                for r in READINGS:
+                    mon.samples[r] = [(dt_util.parse_datetime(t), v) for t, v in (d.get("samples") or {}).get(r, [])]
+                    if (st := (d.get("states") or {}).get(r)) is not None:
+                        mon.states[r] = state_from_dict(st)
+                mon.voc_warm_until = dt_util.parse_datetime(d["voc_warm_until"]) if d.get("voc_warm_until") else None
+            except (TypeError, ValueError, KeyError) as err:
+                _LOGGER.warning("Ignoring saved air changes for %s: %s", pm25, err)
 
     def _data(self) -> dict[str, Any]:
         return {
@@ -185,6 +237,14 @@ class AirControl:
                     "voc_warm_until": r.voc_warm_until.isoformat() if r.voc_warm_until else None,
                 }
                 for fan, r in self.rooms.items()
+            },
+            "monitors": {
+                pm25: {
+                    "samples": {r: [[t.isoformat(), v] for t, v in m.samples[r]] for r in READINGS},
+                    "states": {r: state_to_dict(m.states[r]) for r in READINGS},
+                    "voc_warm_until": m.voc_warm_until.isoformat() if m.voc_warm_until else None,
+                }
+                for pm25, m in self.monitors.items()
             },
         }
 
@@ -220,6 +280,62 @@ class AirControl:
     def _on_tick(self, _now: datetime | None) -> None:
         for room in self.rooms.values():
             self.hass.async_create_task(self._evaluate(room))
+        self.hass.async_create_task(self._sample_monitors())
+
+    # ---------- air changes (one sample a minute per monitor) ----------
+    async def _sample_monitors(self) -> None:
+        async with self._monitor_lock:
+            try:
+                await self._monitor_step(dt_util.now())
+            except Exception:  # noqa: BLE001 - never let it stop the purifier plans
+                _LOGGER.exception("Air control: air changes failed")
+
+    async def _monitor_step(self, now: datetime) -> None:
+        started: list[tuple[Monitor, Change]] = []
+        normal: list[tuple[Monitor, Change]] = []
+        for m in self.monitors.values():
+            if m.sampled_at and (now - m.sampled_at).total_seconds() < 55:
+                continue
+            m.sampled_at = now
+            for r in READINGS:
+                eid = m.entity(r)
+                v = _fresh(self.hass.states.get(eid) if eid else None, now, self.cfg.sensor_stale_s)
+                if r == "voc":
+                    m.samples[r], m.voc_warm_until = add_voc_sample(m.samples[r], now, v, m.voc_warm_until)
+                else:
+                    m.samples[r] = add_sample(m.samples[r], now, v)
+            warming = m.voc_warm_until is not None and now < m.voc_warm_until
+            for r in READINGS:
+                m.states[r], c = change_step(r, m.samples[r], m.states[r], now, warming)
+                if c is not None:
+                    started.append((m, c))
+                if (d := back_to_normal(m.states[r])) is not None:  # marked first: at most once, even if the write fails
+                    m.states[r] = mark_down_logged(m.states[r])
+                    normal.append((m, d))
+        for m, c in started:  # after every monitor has stepped: changes starting in the same minute see each other
+            await self._log(m.room, obs_entry(c, self.also_in(m, c), int(now.timestamp())), key="obs", now=now, dedupe=False)
+        for m, c in normal:
+            await self._log(m.room, obs_down_entry(c, int(now.timestamp())), key="obs", now=now, dedupe=False)
+        self._store.async_delay_save(self._data, 10)
+        self._notify()
+
+    def also_in(self, mon: Monitor, c: Change) -> list[str]:
+        return also_in(c, [(m.room.conf.name, m.states[c.reading]) for m in self.monitors.values() if m is not mon])
+
+    def changes_of(self, mon: Monitor) -> list[dict[str, Any]]:
+        """The changes shown now at this monitor, main reading first (the change sensor's `changes` attribute)."""
+        out = []
+        for r in READINGS:
+            st = mon.states[r]
+            if not st.active or st.change is None:
+                continue
+            c = st.change
+            out.append({
+                "reading": r, "dir": "up", "from": rounded(r, c.from_value), "from_at": c.from_at.isoformat(),
+                "now": rounded(r, c.now), "peak": rounded(r, c.peak), "peak_at": c.peak_at.isoformat(),
+                "also_in": self.also_in(mon, c), "unit": change_unit(r),
+            })
+        return out
 
     # ---------- one room ----------
     def _observe(self, room: Room, now: datetime) -> RoomObs:
@@ -296,13 +412,15 @@ class AirControl:
         for cb in list(self._listeners):
             cb()
 
-    async def _log(self, room: Room, entry: str, *, key: str, now: datetime) -> None:
-        """Append one entry to the room's activity log (skipping an identical plan logged moments ago)."""
+    async def _log(self, room: Room, entry: str, *, key: str, now: datetime, dedupe: bool = True) -> None:
+        """Append one entry to the room's activity log (skipping an identical plan logged moments ago; observations,
+        which happen once each, skip that check and leave the plans' memory alone)."""
         if not room.conf.log:
             return
-        if room.last_logged and room.last_logged[0] == key and now - room.last_logged[1] < DEDUPE:
-            return
-        room.last_logged = (key, now)
+        if dedupe:
+            if room.last_logged and room.last_logged[0] == key and now - room.last_logged[1] < DEDUPE:
+                return
+            room.last_logged = (key, now)
         await self.hass.services.async_call("input_text", "set_value", {"entity_id": room.conf.log, "value": entry}, blocking=True)
 
     # ---------- for entities ----------
