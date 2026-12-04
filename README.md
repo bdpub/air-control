@@ -78,6 +78,11 @@ cost noise and carbon. PM2.5 still wins when it asks for more; a PM2.5 alert ove
 | V4 | not cleared after 45 min | Auto; advice `air_room` (or `range_hood` with PM2.5 ≥ 15, `keep_closed` with outdoor PM2.5 ≥ 15); no new burst for 60 min (`voc_vent`) |
 | V6 | CO₂ ≥ 1000 ppm for 10 min with VOC ≥ 150 | advice only (`air_room` / `keep_closed`) |
 
+**No effect** (v0.8): after a raise into High, if PM2.5 hasn't fallen 20 % within 10 minutes, the source is in the
+room and a faster fan isn't helping: no climb to Turbo for that reason (a PM2.5 alert still raises to Turbo), and the
+plan sensor's `advice` says `source_in_room`. It ends when the speed leaves High. A step down from Turbo into High
+doesn't arm it. In bedrooms at night the cap keeps High at Medium, so it doesn't act there.
+
 Per-room settings: Settings → Air control → **Configure** → **Per-room rules**: which rooms use it (default: all)
 and which may also start it in daylight (default: none). **Configure → Add a purifier** adds a room later, with the
 same questions as set-up; the other rooms keep what they've learned. A room without its own monitor can use a nearby

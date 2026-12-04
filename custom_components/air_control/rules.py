@@ -10,6 +10,8 @@ every 15 minutes and on start, applies the decision, and persists the state. Rul
 3b. floor (floors.py): at least Medium for a VOC burst (rooms where it's on; by default starting only in the dark),
    at most 45 min; a VOC-entered Medium returns to Auto regardless of the outdoor gate (it was never about particles)
 4. bedroom at night: High capped to Medium (Turbo stays allowed for spikes)
+4c. no effect: raised into High, and PM2.5 hasn't fallen 20 % within 10 min -> a source in the room; no climb to
+   Turbo for that reason (an alert still raises), advice "source_in_room"; ends when the speed leaves High
 5. target above current for raise_after_s -> raise at once (may skip speeds)
 6. reading below the current speed's exit (Turbo 25, High 15, Medium 10) for the hold
    (= time at that speed before it cleared, clamped 2-10 min) -> down one step;
@@ -74,6 +76,21 @@ def _secs(a: datetime | None, b: datetime) -> float:
 
 
 def decide(snap: Snapshot, state: RoomState, cfg: Config = DEFAULT, fl: FloorConfig = FLOORS) -> tuple[Decision | None, RoomState]:
+    d, new = _decide(snap, state, cfg, fl)
+    # 4c bookkeeping: armed only by a raise into High (not a step down from Turbo); cleared whenever we leave High
+    if new.speed != Speed.HIGH:
+        new = replace(new, high_from_pm=None, no_effect=False)
+    elif d is not None and d.target == Speed.HIGH and state.speed < Speed.HIGH and d.reason.code == "raise":
+        new = replace(new, high_from_pm=snap.room.pm25, no_effect=False)
+    return d, new
+
+
+def advice_of(state: RoomState) -> str:
+    """The advice to show: "source_in_room" while High has no effect, else the ventilation advice."""
+    return "source_in_room" if state.no_effect else state.advice
+
+
+def _decide(snap: Snapshot, state: RoomState, cfg: Config, fl: FloorConfig) -> tuple[Decision | None, RoomState]:
     room, now = snap.room, snap.now
 
     # 0. purifier unreachable: nothing to do (the device-offline alert covers it)
@@ -103,6 +120,13 @@ def decide(snap: Snapshot, state: RoomState, cfg: Config = DEFAULT, fl: FloorCon
         state = replace(state, fresh=True)
     current = state.speed
 
+    # 4c. no effect: judged once, 10 min after the raise into High
+    if current == Speed.HIGH and state.high_from_pm is not None and not state.no_effect and _secs(state.entered_at, now) >= cfg.no_effect_s:
+        if pm > state.high_from_pm * (1 - cfg.no_effect_fall):
+            state = replace(state, no_effect=True)
+        else:
+            state = replace(state, high_from_pm=None)  # it's working: disarm
+
     # 2-4. the target
     target = Speed.TURBO if snap.alert_active else _cap(band(pm, cfg), snap, cfg)
     # 3b. floor: a VOC burst asks for at least Medium (never more)
@@ -131,6 +155,8 @@ def decide(snap: Snapshot, state: RoomState, cfg: Config = DEFAULT, fl: FloorCon
     if target > current:
         if snap.alert_active:
             return Decision(Speed.TURBO, Reason("alert", pm)), state.at(Speed.TURBO, now)
+        if state.no_effect and current == Speed.HIGH and target == Speed.TURBO:  # 4c: faster won't help
+            return None, replace(state, rise_since=None, fresh=False)
         if floor_raise:
             why = Reason("voc_burst", snap.room.voc, None, state.voc_b0)
         else:

@@ -14,6 +14,7 @@ from homeassistant.util import dt as dt_util
 from .entries import SPEED_NAME, why
 from .floors import baseline
 from .model import Speed
+from .rules import advice_of
 
 
 def _base(r: Room) -> float:
@@ -87,6 +88,6 @@ class PlanSensor(SensorEntity):
             "voc_dark_only": r.conf.fan not in self._coord.voc_day_rooms,
             "voc_base": round(r.voc_samples and _base(r) or 0) or None,
             "voc_warming": bool(r.voc_warm_until and r.voc_warm_until > dt_util.now()),
-            "advice": r.state.advice or None,
+            "advice": advice_of(r.state) or None,
             "co2_sensor": r.conf.co2,
         }

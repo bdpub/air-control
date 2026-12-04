@@ -70,6 +70,9 @@ class RoomState:
     advice: str = ""
     advice_until: datetime | None = None
     co2_high_since: datetime | None = None
+    # "no effect" (rules.py): PM2.5 when we raised into High (armed), and whether High proved to have no effect
+    high_from_pm: float | None = None
+    no_effect: bool = False
 
     def at(self, speed: Speed, now: datetime, commanded: bool = True, why: str = "") -> RoomState:
         return replace(

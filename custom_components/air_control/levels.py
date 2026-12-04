@@ -49,6 +49,11 @@ class Config:
     auto: Level = PM25_AUTO
     # a higher band must hold this long before raising (filters single-sample blips)
     raise_after_s: float = 60
+    # "no effect" (building-science review 2026-12-04, executor v4.1 §4): after a raise into High, if PM2.5 hasn't
+    # fallen by no_effect_fall within no_effect_s, the source is in the room and faster isn't helping: don't climb to
+    # Turbo for that reason (an alert still does) and advise "source_in_room"
+    no_effect_s: float = 600
+    no_effect_fall: float = 0.2
     # step down one speed after the reading has been below the current speed's exit for
     # hold = time spent at that speed before it cleared, clamped to [hold_min_s, hold_max_s]
     hold_min_s: float = 120

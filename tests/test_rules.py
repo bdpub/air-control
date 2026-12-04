@@ -240,3 +240,50 @@ def test_reasons_cite_their_level():
     _, st = decide(snap(30), state(A))
     d, _ = decide(snap(30, now=at(14, 1)), st)
     assert isinstance(d.reason, Reason) and d.reason.limit and "EU Directive" in d.reason.limit.source
+
+
+# ---------- 4c. no effect (a source in the room; building-science review 2026-12-04, executor v4.1 §4) ----------
+def test_no_effect_after_ten_minutes_at_high_blocks_turbo():
+    # raised into High at 30; still 30 ten minutes later -> no effect; then 40 (Turbo band) doesn't climb
+    r = run([30] * 12 + [40] * 4, start=at(14))
+    assert r.sequence() == [H]
+    assert T not in r.speeds
+
+
+def test_high_that_works_is_disarmed_and_turbo_still_allowed():
+    # raised into High at 30; down to 20 (≥ 20 % lower) after ten minutes -> working; a later 40 climbs to Turbo
+    r = run([30] * 2 + [20] * 10 + [40] * 3, start=at(14))
+    assert r.sequence() == [H, T]
+
+
+def test_no_effect_state_and_advice():
+    from custom_components.air_control.rules import advice_of
+
+    st = state(A)
+    for i, pm in enumerate([30] * 12):
+        _, st = decide(snap(pm, now=at(14, i)), st)
+    assert st.speed == H and st.no_effect and advice_of(st) == "source_in_room"
+
+
+def test_alert_still_raises_to_turbo_when_high_has_no_effect():
+    st = state(H, since_min=15, high_from_pm=30.0, no_effect=True)
+    d, st = decide(snap(40, alert=True), st)
+    assert d.target == T and d.reason.code == "alert"
+    assert not st.no_effect and st.high_from_pm is None  # left High: cleared
+
+
+def test_step_down_from_turbo_into_high_does_not_arm():
+    st = state(T, since_min=5)
+    for i in range(12):  # 24 (< Turbo's exit 25) until the hold passes -> down to High
+        d, st = decide(snap(24, now=at(14, i)), st)
+    assert st.speed == H and st.high_from_pm is None
+    for i in range(12, 26):  # High for > 10 min at a flat 30, then the Turbo band: climbs (never armed)
+        d, st = decide(snap(30 if i < 24 else 40, now=at(14, i)), st)
+    assert st.speed == T
+
+
+def test_no_effect_clears_when_leaving_high():
+    st = state(H, since_min=15, high_from_pm=30.0, no_effect=True)
+    for i in range(12):  # 12 (< High's exit 15) until the hold passes -> down to Medium
+        _, st = decide(snap(12, now=at(14, i)), st)
+    assert st.speed == M and not st.no_effect and st.high_from_pm is None
