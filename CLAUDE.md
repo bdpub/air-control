@@ -14,4 +14,4 @@ data (rooms, people, phones, addresses) in code, tests or docs; house details li
 ## Design principles
 Shared by all of the owner's projects; one source, imported here:
 
-@~/src/home-assistant/docs/design-principles.md
+@../home-assistant/docs/design-principles.md

@@ -3,5 +3,6 @@
 # Extra arguments go to pytest, e.g. scripts/test.sh tests/test_floors.py -k burst
 set -e
 cd "$(dirname "$0")/.."
+scripts/check-paths.sh
 docker build -q -t air-control-test:py314 -f Dockerfile.test . >/dev/null
 exec docker run --rm -v "$PWD":/src air-control-test:py314 python -m pytest -q -p no:cacheprovider "$@"
