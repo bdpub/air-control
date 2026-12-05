@@ -2,11 +2,11 @@
 
 Purifier speeds and air-quality alerts for Home Assistant, as small pure Python modules with table-driven tests.
 
-**Status: step 2 of 6, shadow mode.** Installable from the Marketplace (custom repository, Integration). It
-observes each room's PM2.5 and purifier, decides with the pure modules, shows its plan (one sensor per room:
-"<room> air control plan", with the reason and its source) and appends **plan** entries to the room's activity log,
-but **never sends a command**: the existing automations stay in charge. Since v0.10 the executor runs too, in shadow
-(below): it records what it would send to each purifier. Active mode comes room by room later.
+**Status: rooms in shadow; ready to make a room active (v0.10.0-beta.3).** Installable from the Marketplace (custom
+repository, Integration). It observes each room's PM2.5 and purifier, decides with the pure modules, shows its plan
+(one sensor per room: "<room> air control plan", with the reason and its source) and appends **plan** entries to the
+room's activity log. Each room has a mode: in `shadow` (where every room starts) the existing automations stay in
+charge and Air control only records what it would send; in `active` Air control runs the purifier (below).
 
 ### Set up
 1. Marketplace → *Add from a GitHub link* → this repo, category Integration → download → restart Home Assistant.
@@ -132,16 +132,55 @@ When the change ends by decaying, one more entry says it is back to normal (ISA-
 "dir":"down","from":<peak>,"to":<now>,"since":<the rise's since>,"at":…}`), once, also across restarts. A change still
 high at 60 min writes nothing more: it isn't back to normal, and the level's own caution or alert takes over.
 
-### Executor (shadow) (v0.10.0)
-**What it is:** the part that will carry out the plan: it compares the rules' target with what the purifier reports
-and decides what to send (`winix.set_state`, from the bdpub Winix fork). In this release it **sends nothing**
-(`EXECUTOR_SENDS = False` in `coordinator.py`, with a test); it records what it would do, so a few days of real
-reports show how often it would act before any room is switched to `active`. Design: the slim executor (v4.1) in the
-owner's home-assistant docs; `executor.py` is pure, with table tests in `tests/test_executor.py`.
+### Executor (v0.10.0)
+**What it is:** the part that carries out the plan: it compares the rules' target with what the purifier reports and
+decides what to send (`winix.set_state`, from the bdpub Winix fork). Design: the slim executor (v4.1, with the v4.2
+amendments) in the owner's home-assistant docs; `executor.py` is pure, with table tests in `tests/test_executor.py`.
 
 **Mode per room:** `input_select.air_control_<room>` (from the purifier's id: `fan.winix_living_room` →
-`input_select.air_control_living_room`): `shadow` and `active` run the executor, `off` and `fallback` don't. A missing
-or unknown helper counts as `shadow`. In this release `active` also only records.
+`input_select.air_control_living_room`), the only gate:
+
+| Mode | Who commands the purifier | Air control |
+|---|---|---|
+| `shadow` (the start) | the legacy automation and alert script | records what it would send; plan rows `mode: shadow` |
+| `active` | **Air control only** (the legacy writers stand aside) | sends; plan rows `mode: active` |
+| `off` | nobody | nothing (no plan rows) |
+| `fallback` | the watchdog put it on Winix Auto | nothing (no plan rows) |
+
+A missing or unknown helper counts as `shadow`.
+
+**Making a room active:** set its helper (Settings → Devices & services → Helpers → "Air control <room>") to
+`active`. Air control waits for two reports of the purifier, then sends when the purifier doesn't match the plan.
+**Rollback:** set it back to `shadow` (the legacy automation takes over at its next run). If Air control stops
+responding, the watchdog (an automation in the owner's set-up; below) sets the room to `fallback` and puts the
+purifier on Winix Auto; set it back to `active` when Air control is healthy.
+
+**A send, in an active room:** decided in the room's step; carried out outside the room's lock (a slow call, up to
+~3 min with the fork's device lock, never holds up the room's next step; one send per room at a time: the next step
+waits for it, "sending"): the mode checked; a `cmd` row appended (`{"t":"cmd","req":"medium",…,"by":"air_control",
+"at":…}`, the rules' reason as in the plan row; never held back by the plans' 10-min dedupe; if writing it fails,
+that is logged and the send goes ahead); then, **under the room's lock**, the last check (still `active`, and no
+person's hold started meanwhile unless an alert is on: the watchdog's fallback, a switch to shadow or a new hold always
+wins → nothing sent, `exec_reason: mode_changed` / `held`), the send recorded (the executor's `last_request` only now)
+and `winix.set_state` started with the whole target; its result recorded. `ok: false` or an error → `exec_reason:
+send_failed` and `send_error` (the code, until a call succeeds); the next reports retry, spaced from the call's end.
+No call timeout (cancelling doesn't stop the fork's sequence, and sends must never overlap): a send still in flight
+after 5 min stops the room's heartbeat, so the watchdog takes the room over. An alert's send through a person's hold
+ends the hold (when the alert ends, the room returns to the rules' target). The card shows a command with no
+matching change as "Not applied". No new row types.
+
+**Plan rows in active rooms** carry `mode: "active"` and, when the executor didn't send that plan at that step, why
+(`held`: person with `until`, budget with `until`, spacing, satisfied, unavailable, waiting; see `entries.py`), so the
+card can say "Not sent: Medium · …".
+
+**Budget notification:** Configure → **Notifications**: a notify action (default none). The budget counts only resends
+whose call returned ok (the purifier took it and then reported something else); failed calls (a Winix cloud outage)
+don't use it, and a call that succeeds after failures clears it. When a purifier keeps changing back (4 resends of the
+same request in an hour), Air control stops sending that request for the hour and sends one passive note per incident
+(until the purifier holds its target again): "Air control can't keep the <room> purifier at <speed>: it keeps
+changing back. It stops trying for an hour." (or, if the last call failed, "Air control can't reach the <room>
+purifier (Winix <error>)…"). Without a target, only the plan sensor shows it (`exec_reason: budget`, diagnostics
+`budget_hits`).
 
 | Rule | |
 |---|---|
@@ -153,13 +192,14 @@ or unknown helper counts as `shadow`. In this release `active` also only records
 | Budget | at most 4 resends of the same request an hour (not ladder steps, not the first send after a person); the next is a `budget_hit`, once. A resend also needs a report ≥ 60 s after the send |
 | Baseline | after a restart, an unavailable spell or a mode change, two new reports before acting; a mode change also clears pending, hold and budget |
 
-**Where to see it:** the plan sensor's attributes `would_send` (the last request it would have sent, as for
-`winix.set_state`, or none), `would_send_at`, `hold_until`, `exec_reason` (the last step's code: `satisfied`,
+**Where to see it:** the plan sensor's attributes `would_send` (the last request decided, as for `winix.set_state`;
+in shadow it would have sent it), `would_send_at`, `hold_until`, `exec_reason` (the last step's code: `satisfied`,
 `waiting`, `checking`, `hold`, `spacing`, `budget`, `baseline`, `unavailable`, `off`, `fallback`, `would_repeat`,
-`legacy`, `sends_disabled`; a send: `two_reports`, `resend`, `urgent`, `hold_ended`, `plasmawave`; `person` when a
-hold starts). Diagnostics add per-day counters for the last 7 days (`would_send`, `holds`, `budget_hits`, `persons`,
-`legacy`, `reports`) and the executor's state. No new log rows, no change to the plan rows. The state (hold, last
-request, budget) is kept across restarts.
+`legacy`, `sending`, `mode_changed`, `held`, `send_failed`; a send: `two_reports`, `resend`, `urgent`, `hold_ended`,
+`plasmawave`; `person` when a hold starts), and in active rooms `sent_at` (the last call that returned ok) and
+`send_error`. Diagnostics add per-day counters for the last 7 days (`would_send`, `holds`, `budget_hits`, `persons`,
+`legacy`, `reports`, `sent`, `send_failed`) and the executor's state. The state (hold, last request, budget) is kept
+across restarts.
 
 **Shadow and the legacy automation:** in shadow the legacy automation still moves the purifiers. Its writes are
 recognised from its `cmd` rows in the room's activity log (`by` anything but `air_control`/`watchdog`, e.g.
@@ -171,13 +211,10 @@ real exercise is the first `active` room. What to expect per room and day: `repo
 `persons`/`holds` only for what people did; `legacy` ≈ the legacy automation's `cmd` rows; `would_send` single
 digits on a quiet day; `budget_hits` 0.
 
-**`active` in this release:** nothing commands the purifier (the legacy automation stands aside, the executor doesn't
-send, no watchdog yet). Air control logs a warning and the plan sensor shows `exec_reason: sends_disabled`; set the
-room back to `shadow`.
-
-**In `active` rooms** (implemented, not used yet): the rules take their PM2.5 alert from the room's
-`sensor.<monitor>_pm2_5_alert` (High / Very high; the sensor that sends the push), and rule 0b (switched off → back
-on) is left to the executor. In `shadow` rooms the plans are unchanged.
+**The rules in `active` rooms:** they take their PM2.5 alert from the room's `sensor.<monitor>_pm2_5_alert` (High /
+Very high; the sensor that sends the push), and rule 0b (switched off → back on) is left to the executor (a person's
+off is held 30 min). The purifier's speed isn't fed back (`fan_speed=None`): only the executor compares. In `shadow`
+rooms the plans are unchanged.
 
 ### Heartbeat for the watchdog (v0.10.0-beta.2)
 Each plan sensor has a `heartbeat` attribute (ISO time): the end of the last room step that completed, seeded when

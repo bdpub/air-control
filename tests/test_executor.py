@@ -13,7 +13,7 @@ import pytest
 
 from custom_components.air_control.executor import (
     ACTIVE, FALLBACK, OFF, SHADOW, Action, ExecState, FanObs, LegacyCmd, Report, from_dict, legacy_from_row,
-    parse_preset, request_for, restarted, satisfied, step, to_dict,
+    mark_sent, parse_preset, request_for, restarted, satisfied, send_done, step, to_dict,
 )
 from custom_components.air_control.model import RoomObs, RoomState, Snapshot, Speed
 from custom_components.air_control.rules import decide
@@ -523,3 +523,70 @@ def test_review_s1_shadow_counters_match_the_executor_alone():
     assert shadow == {"would_send": 1, "holds": 0, "budget_hits": 0, "persons": 0, "legacy": 2}
     assert [w for _, w in shadow_sends] == ["medium"]
     assert shadow_sends[0][0] - alone_sends[0][0] <= 60
+
+
+# ---------- active rooms: the send carried out by the coordinator (defer, busy, mark_sent) ----------
+def _obs(rep: Report, at: datetime) -> FanObs:
+    return FanObs(True, at, rep.on, rep.preset, rep.airflow, rep.plasmawave)
+
+
+def test_defer_returns_the_send_without_recording_it():
+    d = settled(AUTO_LOW, M)
+    st, a = step(d.st, M, False, _obs(AUTO_LOW, d.reported), ACTIVE, T0, defer=True)
+    assert (a.kind, a.payload) == ("send", REQ_MED) and st == d.st  # last_request only once the coordinator records it
+    st2 = mark_sent(st, REQ_MED, T0)
+    assert st2.last_request == REQ_MED and st2.pending and st2.recent == () and st2.before == AUTO_LOW and st2.unmet
+
+
+def test_busy_waits_instead_of_stacking_and_still_takes_reports_in():
+    d = settled(AUTO_LOW, M)
+    st, a = step(d.st, M, False, _obs(AUTO_LOW, T0), ACTIVE, T0, busy=True)
+    assert (a.kind, a.reason, a.report) == ("none", "sending", True) and st.last_reported == T0 and st.last_request is None
+
+
+def test_only_a_resend_whose_call_returned_ok_uses_the_budget():  # send review M2
+    st = replace(settled(AUTO_LOW, M, REQ_MED).st, sent_at=T0 - timedelta(minutes=5), last_ok="manual:medium")
+    assert mark_sent(st, REQ_MED, T0).counting and mark_sent(st, REQ_MED, T0).resends == ()  # not before it returns
+    assert send_done(mark_sent(st, REQ_MED, T0), REQ_MED, True, T0).resends == ((T0, "manual:medium"),)
+    failed = send_done(mark_sent(st, REQ_MED, T0), REQ_MED, False, T0)
+    assert failed.resends == () and failed.failed and failed.last_ok == ""
+    again = send_done(mark_sent(failed, REQ_MED, T0), REQ_MED, True, T0)
+    assert again.resends == ()  # after a failure the purifier never got it: not "changing back"
+    assert mark_sent(st, REQ_MED, T0, shadow=True).counting is False
+    assert mark_sent(st, REQ_HIGH, T0).counting is False  # a different request: a ladder step
+
+
+def test_send_done_spaces_from_the_calls_end_and_drops_reports_from_during_it():  # send review S2
+    st = mark_sent(settled(AUTO_LOW, M).st, REQ_MED, T0)
+    st = replace(st, recent=(AUTO_LOW, AUTO_LOW))  # two reports came in during an 80 s call
+    done = send_done(st, REQ_MED, True, T0 + timedelta(seconds=80))
+    assert done.sent_at == T0 + timedelta(seconds=80) and done.recent == ()
+
+
+def test_a_success_after_failures_clears_the_budget():
+    st = replace(settled(AUTO_LOW, M).st, failed=True, budget_key="manual:high", budget_until=T0 + timedelta(minutes=30))
+    done = send_done(mark_sent(st, REQ_MED, T0), REQ_MED, True, T0)
+    assert (done.budget_key, done.budget_until, done.failed) == ("", None, False)
+
+
+def test_an_urgent_send_ends_a_persons_hold():  # send review S1
+    st = replace(settled(MAN_LOW, T).st, hold_until=T0 + timedelta(minutes=25))
+    assert mark_sent(st, REQ_TURBO, T0, urgent=True).hold_until is None
+    assert mark_sent(st, {"plasmawave": False}, T0).hold_until == st.hold_until
+    d = settled(MAN_LOW, T)
+    d.st = replace(d.st, hold_until=T0 + timedelta(minutes=25))
+    assert d.tick(0, urgent=True).reason == "urgent" and d.st.hold_until is None
+    d.urgent, d.target = False, M  # the alert ends: back to the rules' target, not Turbo until the hold would end
+    d.report(30, MAN_TURBO)
+    d.report(60)
+    assert d.sends()[-1] == (60, REQ_MED)
+
+
+def test_budget_hit_carries_the_refused_request():
+    d = settled(AUTO_LOW, T)
+    s = 0
+    while s < 400:
+        d.report(s)
+        s += 30
+    (hit,) = [a for _, a in d.log if a.kind == "budget_hit"]
+    assert hit.payload == REQ_TURBO

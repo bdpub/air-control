@@ -2,8 +2,9 @@
 
 Decisions live in pure modules (levels, model, rules, alerts, stats, entries) with table-driven tests.
 This file and coordinator.py / sensor.py / config_flow.py are the thin Home Assistant glue.
-Mode today: **shadow** — it observes, decides, shows its plan (a sensor per room) and appends "plan" entries to each
-room's activity log, but never sends a command. Home Assistant modules are imported lazily so the pure modules can
+Each room has a mode (input_select.air_control_<room>): in **shadow** it observes, decides, shows its plan (a sensor
+per room) and appends "plan" entries to the room's activity log, and records what it would send; in **active** it
+also sends (winix.set_state); off and fallback rooms are left alone. Home Assistant modules are imported lazily so the pure modules can
 be tested without Home Assistant installed.
 """
 

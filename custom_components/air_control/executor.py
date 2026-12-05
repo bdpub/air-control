@@ -117,6 +117,9 @@ class ExecState:
     cand_at: datetime | None = None  # when the change in `cand` was first reported
     unmet: bool = False  # shadow: no report has satisfied the target since the last would-send (don't repeat it)
     legacy_target: int | None = None  # shadow: the target when the legacy automation last moved the purifier
+    last_ok: str = ""  # the request whose last call returned ok ("" after a failed one): only its resends use the budget
+    failed: bool = False  # the last call failed
+    counting: bool = False  # the send in flight is a resend that uses the budget once it returns ok
 
 
 @dataclass(frozen=True)
@@ -286,15 +289,21 @@ def step(
     now: datetime,
     cfg: ExecConfig = EXEC,
     legacy: tuple[LegacyCmd, ...] = (),
+    defer: bool = False,
+    busy: bool = False,
 ) -> tuple[ExecState, Action]:
-    """One executor step. Reasons: off | fallback (the mode) · unavailable · baseline (waiting for reports) ·
+    """One executor step. `defer`: a send is returned but not recorded in the state; the caller records it with
+    `mark_sent` once it has re-checked the mode, right before the call (active rooms). `busy`: a send is in flight for
+    this room: reports are still taken in, but nothing new is sent ("sending") until it is done.
+    Reasons: Reasons: off | fallback (the mode) · unavailable · baseline (waiting for reports) ·
     checking (a change that isn't ours, waiting for the next report) · hold · satisfied · waiting (one unsatisfied
     report) · spacing · budget · would_repeat (shadow: the same would-send again, not recorded) · legacy (shadow: the
     legacy automation moved the purifier; nothing recorded against that until the target changes); a send:
     two_reports · resend · urgent (through a hold) · hold_ended · plasmawave (alone, during a hold); hold_started:
-    person; budget_hit: budget. `legacy`: the legacy automation's cmd rows (shadow only)."""
+    person; budget_hit: budget (with the refused request as payload); sending (busy). `legacy`: the legacy
+    automation's cmd rows (shadow only)."""
     new = fan.available and fan.reported_at is not None and fan.reported_at != st.last_reported and mode not in (OFF, FALLBACK)
-    st, act = _step(st, target, urgent, fan, mode, now, cfg, legacy)
+    st, act = _step(st, target, urgent, fan, mode, now, cfg, legacy, (defer, busy))
     return st, replace(act, report=new)
 
 
@@ -307,6 +316,7 @@ def _step(
     now: datetime,
     cfg: ExecConfig,
     legacy: tuple[LegacyCmd, ...],
+    how: tuple[bool, bool],
 ) -> tuple[ExecState, Action]:
     if mode != st.mode:  # entering active, leaving fallback, ...: a baseline from a clean state
         st = ExecState(mode=mode, last_reported=st.last_reported)
@@ -336,12 +346,20 @@ def _step(
                 until = now + timedelta(seconds=cfg.hold_s)
                 st = replace(st, hold_until=until, pending=False)
                 return st, Action("hold_started", "person", until=until, person=True)
-    st, act = _act(st, target, urgent, now, cfg, mode, person, hold_ended)
+    st, act = _act(st, target, urgent, now, cfg, mode, person, hold_ended, how)
     return st, replace(act, legacy=was_legacy)
 
 
 def _act(
-    st: ExecState, target: Speed, urgent: bool, now: datetime, cfg: ExecConfig, mode: str, person: bool, hold_ended: bool
+    st: ExecState,
+    target: Speed,
+    urgent: bool,
+    now: datetime,
+    cfg: ExecConfig,
+    mode: str,
+    person: bool,
+    hold_ended: bool,
+    how: tuple[bool, bool],
 ) -> tuple[ExecState, Action]:
     if st.cand is not None:
         return st, Action("none", "checking", person=person)
@@ -357,12 +375,12 @@ def _act(
 
     if st.hold_until is not None and not urgent:
         if cur.on and cur.plasmawave:
-            return _send(st, {"plasmawave": False}, lambda r: bool(r.on and r.plasmawave), now, cfg, "plasmawave", person, mode)
+            return _send(st, {"plasmawave": False}, lambda r: bool(r.on and r.plasmawave), now, cfg, "plasmawave", person, mode, how)
         return st, Action("none", "hold", person=person)
     if satisfied(target, cur):
         return replace(st, unmet=False), Action("none", "satisfied", person=person)
     why = "urgent" if st.hold_until is not None else "hold_ended" if hold_ended else "two_reports"
-    return _send(st, request_for(target, cur), lambda r: not satisfied(target, r), now, cfg, why, person, mode)
+    return _send(st, request_for(target, cur), lambda r: not satisfied(target, r), now, cfg, why, person, mode, how)
 
 
 def _send(
@@ -374,18 +392,17 @@ def _send(
     why: str,
     person: bool,
     mode: str,
+    how: tuple[bool, bool],
 ) -> tuple[ExecState, Action]:
+    defer, busy = how
     if len(st.recent) < 2 or not all(unsatisfied(r) for r in st.recent):
         return st, Action("none", "waiting", person=person)
+    if busy:  # a send for this room is still in flight: wait for it, never stack a second one
+        return st, Action("none", "sending", person=person)
     if st.sent_at is not None and (now - st.sent_at).total_seconds() < cfg.spacing_s:
         return st, Action("none", "spacing", person=person)
     key = _key(req)
-    # a resend: the same request again, with no person's change since the last send ("it keeps changing back")
-    resend = (
-        st.last_request is not None
-        and _key(st.last_request) == key
-        and not (st.person_at is not None and st.sent_at is not None and st.person_at > st.sent_at)
-    )
+    resend = _resend(st, key)
     if resend and mode == SHADOW:
         # a would-send never applies, so "still unsatisfied" says nothing about the purifier: record each target
         # once, until the target changes, a person's change intervenes, or a report satisfies it
@@ -398,21 +415,59 @@ def _send(
             return st, Action("none", "spacing", person=person)
         if st.budget_key == key:
             return st, Action("none", "budget", person=person)
+    if resend and st.last_ok == key:  # the last call of it returned ok and the purifier reports something else: budget
         same = [t for t, k in st.resends if k == key]
         if len(same) >= cfg.budget:
             until = min(same) + timedelta(seconds=cfg.budget_window_s)
-            return replace(st, budget_key=key, budget_until=until), Action("budget_hit", "budget", until=until, person=person)
-    st = replace(
+            act = Action("budget_hit", "budget", payload=req, until=until, person=person)
+            return replace(st, budget_key=key, budget_until=until), act
+    act = Action("send", "resend" if resend else why, payload=req, person=person)
+    if defer:
+        return st, act
+    st = mark_sent(st, req, now, shadow=mode == SHADOW, urgent=why == "urgent")
+    return (st if mode == SHADOW else send_done(st, req, True, now)), act
+
+
+def _resend(st: ExecState, key: str) -> bool:
+    """The same request again, with no person's change since the last send ("it keeps changing back")."""
+    return (
+        st.last_request is not None
+        and _key(st.last_request) == key
+        and not (st.person_at is not None and st.sent_at is not None and st.person_at > st.sent_at)
+    )
+
+
+def mark_sent(st: ExecState, req: dict[str, Any], now: datetime, shadow: bool = False, urgent: bool = False) -> ExecState:
+    """Record a send (in active rooms: under the room's lock, after the last mode check, right before the call): the
+    last request, pending, the report before it. Two new reports are needed before judging (and sending) again. An
+    urgent send (an alert through a person's hold) ends the hold: when the alert ends, the room returns to the rules'
+    target instead of staying at our Turbo until the hold would have expired."""
+    key = _key(req)
+    return replace(
         st,
         last_request=req,
         sent_at=now,
-        before=st.recent[-1],
+        before=st.recent[-1] if st.recent else st.prev,
         pending=True,
-        recent=(),  # two new reports before judging (and sending) again
-        resends=(*st.resends, (now, key)) if resend else st.resends,
+        recent=(),
         unmet=True,
+        counting=_resend(st, key) and st.last_ok == key and not shadow,
+        hold_until=None if urgent else st.hold_until,
     )
-    return st, Action("send", "resend" if resend else why, payload=req, person=person)
+
+
+def send_done(st: ExecState, req: dict[str, Any], ok: bool, now: datetime) -> ExecState:
+    """The call's result (active rooms). Spacing runs from now (the call's end), and reports from during the call
+    don't count toward the next send. Only a resend whose call returned ok uses the budget (a purifier that keeps
+    changing back, not a Winix cloud that fails); a call that succeeds after failures clears the budget."""
+    key, was_failed, counted = _key(req), st.failed, st.counting
+    st = replace(st, sent_at=now, recent=(), counting=False)
+    if not ok:
+        return replace(st, last_ok="", failed=True)
+    st = replace(st, last_ok=key, failed=False, resends=(*st.resends, (now, key)) if counted else st.resends)
+    if was_failed:
+        st = replace(st, budget_key="", budget_until=None)
+    return st
 
 
 # ---- persistence (the coordinator stores this with the room) ----
@@ -452,6 +507,9 @@ def to_dict(st: ExecState) -> dict[str, Any]:
         "cand_at": _t(st.cand_at),
         "unmet": st.unmet,
         "legacy_target": st.legacy_target,
+        "last_ok": st.last_ok,
+        "failed": st.failed,
+        "counting": st.counting,
     }
 
 
@@ -475,4 +533,7 @@ def from_dict(d: dict[str, Any]) -> ExecState:
         cand_at=_p(d.get("cand_at")),
         unmet=bool(d.get("unmet", False)),
         legacy_target=d.get("legacy_target"),
+        last_ok=d.get("last_ok", ""),
+        failed=bool(d.get("failed", False)),
+        counting=bool(d.get("counting", False)),
     )

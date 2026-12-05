@@ -16,6 +16,17 @@ a room that changes later carries the earlier room in its `also`.
 Back to normal, once, when a change ends by decaying (not when it is still high at 60 min: no entry then):
   {"t":"obs","what":"voc","dir":"down","from":485,"to":190,"since":…,"at":…}
 from: the peak; to: the reading then; since: the rise's `since` (the entry it closes); at: when it ended.
+A command Air control sent (active rooms; written before the call, through no dedupe), in the legacy rows' format:
+  {"t":"cmd","req":"medium","pm":18.2,"op":"ge","lim":15,"ref":"WHO","by":"air_control","at":…}
+  {"t":"cmd","req":"plasmawave_off","why":"plasmawave","by":"air_control","at":…}
+req: auto | medium | high | turbo | plasmawave_off ("on":1 = turn the purifier on too); the reason is the rules' last
+decision (a reading or a code), as in its plan row. Plan rows carry the room's mode: "shadow", or "active". In an
+active room a plan the executor didn't send at that step ("Not sent") says why, as data:
+  {"t":"plan","req":"medium",…,"held":"person","until":1796443800,"by":"air_control","mode":"active","at":…}
+held: person (a person's change: held `until`) | budget (the hourly resend limit: `until`) | spacing (too soon after
+the last send) | satisfied (the purifier already does it, e.g. Winix Auto at a higher airflow) | unavailable |
+waiting (reports still to come, a change being checked, a send in flight). No `held` when it was sent (a cmd row
+follows). off/fallback rooms write no plan rows.
 An input_text holds at most 255 characters, so every entry is checked against that limit.
 
 `why()` below is the one human sentence, for the plan sensor's attribute in Home Assistant (not for the log).
@@ -80,17 +91,38 @@ def reason_data(reason: Reason) -> dict:
 def _dump(entry: dict) -> str:
     s = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
     if len(s) > MAX_LEN:  # never expected (codes and numbers); drop optional detail rather than lose the entry
-        entry = {k: v for k, v in entry.items() if k in ("t", "req", "on", "by", "mode", "at")}
+        entry = {k: v for k, v in entry.items() if k in ("t", "req", "on", "held", "until", "by", "mode", "at")}
         s = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
     return s
 
 
-def plan_entry(d: Decision, at: int, mode: str = "shadow") -> str:
+def plan_entry(d: Decision, at: int, mode: str = "shadow", held: str | None = None, until: int | None = None) -> str:
+    """A rules decision. `mode`: the room's ("shadow" | "active"). In active rooms, a plan the executor didn't send at
+    that step says why: `held` person | budget (with `until`, epoch seconds) | spacing | satisfied | unavailable |
+    waiting."""
     e: dict = {"t": "plan", "req": REQ[d.target]}
     if d.turn_on:
         e["on"] = 1
     e.update(reason_data(d.reason))
+    if held:
+        e["held"] = held
+        if until is not None:
+            e["until"] = until
     e.update({"by": BY, "mode": mode, "at": at})
+    return _dump(e)
+
+
+def cmd_entry(req: dict, reason: Reason | None, at: int) -> str:
+    """The command Air control is about to send (winix.set_state's fields), with the rules' reason."""
+    if "mode" not in req:
+        e: dict = {"t": "cmd", "req": "plasmawave_off", "why": "plasmawave"}
+    else:
+        e = {"t": "cmd", "req": req["mode"] if req["mode"] == "auto" else req["airflow"]}
+        if req.get("on"):
+            e["on"] = 1
+        if reason is not None:
+            e.update(reason_data(reason))
+    e.update({"by": BY, "at": at})
     return _dump(e)
 
 

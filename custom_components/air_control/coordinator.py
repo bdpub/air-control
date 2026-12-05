@@ -1,22 +1,25 @@
 """The only module with timing and I/O: observe Home Assistant, call the pure modules, record the outcome.
 
-Shadow mode: the plan evolves on its own (the purifier's real speed is not fed back, since the existing automation
-is still in charge) and nothing is sent to a purifier. Each decision updates the room's plan sensor and appends a
-"plan" entry to the room's activity log. Once a minute each monitor (a distinct PM2.5 sensor; rooms may share one) is
+The plan evolves on its own (the purifier's real speed is not fed back; only the executor compares with the purifier).
+Each decision updates the room's plan sensor and appends a "plan" entry to the room's activity log (mode "shadow" or
+"active"; none in `off` and `fallback` rooms, where Air control commands nothing). Once a minute each monitor (a distinct PM2.5 sensor; rooms may share one) is
 sampled for air changes (changes.py): its change sensor shows them and each one appends an "obs" entry, once, to the log
 of the first room using that monitor (and a "down" one when it returns to normal). PM2.5 alerts are evaluated on the rolling 1-hour mean of readings this
 integration has collected (persisted across restarts); until it has ~50 minutes of readings it does not evaluate them.
 
 The executor (executor.py) runs in every room whose mode helper (`input_select.air_control_<room>`; missing = shadow)
 is `shadow` or `active`, on every step and on every report of the purifier (a new `last_reported`, even when nothing
-changed): it records what it would send, holds and budget hits on the plan sensor and in diagnostics. In this release
-it never sends (EXECUTOR_SENDS); in `active` rooms the rules already take their alert from the room's `*_alert` sensor
-and leave "switched off" to the executor.
+changed). In `shadow` it records what it would send, holds and budget hits on the plan sensor and in diagnostics. In
+`active` it sends: decided under the room's lock, then carried out outside it (a slow call never holds up the room's
+next step; one send per room at a time): the mode is re-checked, a "cmd" row is appended, the mode is re-checked once
+more right before winix.set_state, and the result is recorded under the lock again. In `active` rooms the rules take
+their alert from the room's `*_alert` sensor and leave "switched off" to the executor.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timedelta
@@ -39,10 +42,10 @@ from .changes import (
     state_to_dict, step as change_step, unit_of as change_unit,
 )
 from .floors import baseline as voc_baseline, update_history
-from .entries import alert_plan_entry, obs_down_entry, obs_entry, plan_entry
+from .entries import SPEED_NAME, alert_plan_entry, cmd_entry, obs_down_entry, obs_entry, plan_entry
 from .executor import (
     ACTIVE, MODES, SHADOW, Action, ExecState, FanObs, LegacyCmd, from_dict as exec_from_dict, legacy_from_row,
-    parse_preset, restarted, step as exec_step, to_dict as exec_to_dict,
+    AIRFLOW, OFF, FALLBACK, mark_sent, parse_preset, restarted, send_done, step as exec_step, to_dict as exec_to_dict,
 )
 from .levels import DEFAULT, Config
 from .model import Decision, Reason, RoomObs, RoomState, Snapshot, Speed
@@ -58,7 +61,11 @@ DEDUPE = timedelta(minutes=10)  # don't log the same plan again within this time
 _BAD = (STATE_UNAVAILABLE, STATE_UNKNOWN)
 # Migration step 3 (executor in shadow): the executor computes and records what it would send, and never sends.
 # Only the release that makes rooms `active` turns this on (with the cmd row and the budget notification).
-EXECUTOR_SENDS = False
+EXECUTOR_SENDS = True  # the room's mode is the only gate: nothing is sent unless the owner sets a room to `active`
+# A send still in flight after this long stops the room's heartbeat, so the watchdog takes the room over (a Winix
+# sequence is bounded at about 3 minutes, its device lock included; there is no call timeout: cancelling doesn't stop
+# the fork's sequence, and a second send must never overlap the first).
+SEND_STUCK = timedelta(minutes=5)
 EXEC_DAYS = 7  # per-day executor counters kept for diagnostics
 ALERT_ON = ("High", "Very high")  # the room's *_alert sensor: urgent (and, in active rooms, the rules' alert)
 LEGACY_KEEP = timedelta(minutes=10)  # legacy cmd rows kept for matching changes (within 3 min, executor.py)
@@ -67,7 +74,7 @@ LEGACY_KEEP = timedelta(minutes=10)  # legacy cmd rows kept for matching changes
 # change and purifier report; each attribute change is a recorder row, unrecorded attributes included). Seeded when
 # the coordinator starts, so a room whose step never completes after a restart still goes stale.
 HEARTBEAT_EVERY = timedelta(minutes=1)
-COUNTERS = ("would_send", "holds", "budget_hits", "persons", "legacy", "reports")
+COUNTERS = ("would_send", "holds", "budget_hits", "persons", "legacy", "reports", "sent", "send_failed")
 
 
 @dataclass
@@ -105,7 +112,11 @@ class Room:
     would_send_at: datetime | None = None
     exec_days: dict[str, dict[str, int]] = field(default_factory=dict)
     legacy: list[LegacyCmd] = field(default_factory=list)  # recent cmd rows of the legacy writers (shadow), not persisted
-    warned_active: bool = False
+    sending: bool = False  # a send is in flight for this room (no second one meanwhile)
+    sending_since: datetime | None = None
+    budget_noted: str | None = None  # the request a budget note was sent for, until the purifier holds the target again
+    sent_at: datetime | None = None  # the last call that returned ok
+    send_error: str | None = None  # the last call's error code, until a call succeeds
     heartbeat: datetime | None = None  # the end of the last room step that completed (see HEARTBEAT_EVERY)
 
 
@@ -130,6 +141,24 @@ class Monitor:
     def entity(self, reading: str) -> str | None:
         c = self.room.conf
         return {"pm25": c.pm25, "voc": c.voc, "co2": c.co2, "nox": c.nox}[reading]
+
+
+def _held(room: Room, act: Action | None) -> tuple[str | None, int | None]:
+    """Why an active room's plan wasn't sent at this step, as data for its plan row: person (a person's hold, until),
+    budget (until), spacing, satisfied (the purifier already does it), unavailable, or waiting (reports to come, a
+    change being checked, a send in flight). None when it was sent."""
+    if act is None:
+        return "waiting", None
+    if act.kind == "send":
+        return None, None
+    ts = lambda d: int(d.timestamp()) if d else None  # noqa: E731
+    if act.kind == "hold_started" or act.reason == "hold":
+        return "person", ts(room.exec.hold_until)
+    if act.kind == "budget_hit" or act.reason == "budget":
+        return "budget", ts(room.exec.budget_until)
+    if act.reason in ("spacing", "satisfied", "unavailable"):
+        return act.reason, None
+    return "waiting", None
 
 
 def monitor_slug(pm25: str) -> str:
@@ -283,6 +312,8 @@ class AirControl:
                     room.would_send = ex.get("would_send")
                     room.would_send_at = dt_util.parse_datetime(ex["would_send_at"]) if ex.get("would_send_at") else None
                     room.exec_days = {k: dict(v) for k, v in (ex.get("days") or {}).items()}
+                    room.sent_at = dt_util.parse_datetime(ex["sent_at"]) if ex.get("sent_at") else None
+                    room.send_error = ex.get("send_error")
             except (TypeError, ValueError, KeyError, AttributeError) as err:
                 room.exec, room.would_send, room.would_send_at, room.exec_days = ExecState(), None, None, {}
                 _LOGGER.warning("Ignoring the executor's saved state for %s: %s", fan, err)
@@ -313,6 +344,8 @@ class AirControl:
                         "state": exec_to_dict(r.exec),
                         "would_send": r.would_send,
                         "would_send_at": r.would_send_at.isoformat() if r.would_send_at else None,
+                        "sent_at": r.sent_at.isoformat() if r.sent_at else None,
+                        "send_error": r.send_error,
                         "days": r.exec_days,
                     },
                 }
@@ -539,24 +572,45 @@ class AirControl:
         decision, room.state = decide(snap, room.state, self.cfg)
         if decision is not None:
             self._record(room, decision, now)
-            # the decision is its own fact (who decided and why), even when an automation carries it out; the card folds
-            # it into the command's event row and shows it in the event's details
-            await self._log(room, plan_entry(decision, int(now.timestamp())), key=f"{decision.target}:{decision.reason.code}", now=now)
 
-        # the executor: the rules' target vs what the purifier reports
+        # the executor: the rules' target vs what the purifier reports. In active rooms a send is decided here (under
+        # the room's lock) and carried out by _carry_out, outside it
+        act: Action | None = None
+        sends = mode == ACTIVE and EXECUTOR_SENDS
         try:
             fan = fan_obs(self.hass.states.get(room.conf.fan))
             room.legacy = [c for c in room.legacy if abs(now - c.at) <= LEGACY_KEEP]
-            room.exec, act = exec_step(room.exec, room.state.speed, urgent, fan, mode, now, legacy=tuple(room.legacy))
-            self._exec_record(room, act, now, mode)
-            if act.kind == "send" and act.payload is not None and mode == ACTIVE and EXECUTOR_SENDS:
-                await self._send(room, act.payload)
+            room.exec, act = exec_step(
+                room.exec, room.state.speed, urgent, fan, mode, now, legacy=tuple(room.legacy), defer=sends, busy=room.sending
+            )
+            self._exec_record(room, act, now)
+            if sends and act.kind == "send" and act.payload is not None:
+                room.sending, room.sending_since = True, now  # cleared by _carry_out, whatever happens there
+                self.hass.async_create_background_task(
+                    self._carry_out(room, act.payload, urgent), f"air_control send {room.conf.fan}"
+                )
+            elif sends and act.kind == "budget_hit" and act.payload is not None:
+                key = json.dumps(act.payload, sort_keys=True)
+                if room.budget_noted != key:  # once per incident (it ends when the purifier holds the target)
+                    room.budget_noted = key
+                    self.hass.async_create_task(self._notify_budget(room, act.payload))
         except Exception:  # noqa: BLE001 - never let it stop the plans
             _LOGGER.exception("Air control: the executor failed for %s", room.conf.name)
+
+        # the decision is its own fact (who decided and why), even when an automation carries it out; the card folds
+        # it into the command's event row and shows it in the event's details. Written after the executor's step, so an
+        # active room's plan that wasn't sent says why (`held`); none in off/fallback rooms (Air control commands nothing)
+        if decision is not None and mode not in (OFF, FALLBACK):
+            held, until = _held(room, act) if mode == ACTIVE else (None, None)
+            entry = plan_entry(decision, int(now.timestamp()), mode=ACTIVE if mode == ACTIVE else SHADOW, held=held, until=until)
+            await self._log(room, entry, key=f"{decision.target}:{decision.reason.code}", now=now)
         self._store.async_delay_save(self._data, 10)
         # the step completed (the executor's own errors are caught above and don't stop this; a failed step never
         # gets here): the watchdog's sign of life
-        if room.heartbeat is None or now - room.heartbeat >= HEARTBEAT_EVERY:
+        stuck = room.sending and room.sending_since is not None and now - room.sending_since > SEND_STUCK
+        if stuck:  # a send hung: no sign of life, so the watchdog takes this room over (and says so)
+            _LOGGER.warning("Air control: a send to %s has been in flight since %s", room.conf.name, room.sending_since)
+        elif room.heartbeat is None or now - room.heartbeat >= HEARTBEAT_EVERY:
             room.heartbeat = now
         self._notify()  # every evaluation: the plan sensors show the current floor, baseline, warm-up and advice
 
@@ -564,25 +618,26 @@ class AirControl:
     def _record(self, room: Room, d: Decision, now: datetime) -> None:
         room.plan, room.reason, room.decided_at = d.target, d.reason, now
 
-    @callback
-    def _exec_record(self, room: Room, act: Action, now: datetime, mode: str = SHADOW) -> None:
-        """What the executor would do: the plan sensor's attributes and the per-day counters (no log rows)."""
-        room.exec_reason = act.reason
-        if mode == ACTIVE and not EXECUTOR_SENDS:
-            # this release can't send: an active room has no writer at all (the legacy automation stands aside)
-            room.exec_reason = "sends_disabled"
-            if not room.warned_active:
-                _LOGGER.warning(
-                    "Air control: %s is set to active, but this release never sends: nothing commands its purifier. "
-                    "Set it back to shadow", room.conf.name)
-        room.warned_active = mode == ACTIVE
+    def _count(self, room: Room, now: datetime, *keys: str) -> None:
         counts = room.exec_days.setdefault(now.date().isoformat(), {})
-
-        def count(k: str) -> None:
-            counts[k] = counts.get(k, 0) + 1
-
         for k in COUNTERS:
             counts.setdefault(k, 0)
+        for k in keys:
+            counts[k] = counts.get(k, 0) + 1
+        for old in sorted(room.exec_days)[:-EXEC_DAYS]:
+            del room.exec_days[old]
+
+    @callback
+    def _exec_record(self, room: Room, act: Action, now: datetime) -> None:
+        """What the executor decided: the plan sensor's attributes and the per-day counters (no log rows)."""
+        room.exec_reason = act.reason
+        if act.reason == "satisfied":
+            room.budget_noted = None  # the purifier holds the target: a budget incident is over
+        keys: list[str] = []
+
+        def count(k: str) -> None:
+            keys.append(k)
+
         if act.kind == "send":
             room.would_send, room.would_send_at = act.payload, now
             count("would_send")
@@ -596,17 +651,96 @@ class AirControl:
             count("legacy")
         if act.report:
             count("reports")
-        for old in sorted(room.exec_days)[:-EXEC_DAYS]:
-            del room.exec_days[old]
+        self._count(room, now, *keys)
 
-    async def _send(self, room: Room, payload: dict[str, Any]) -> None:
-        """Carry out a send (only when EXECUTOR_SENDS; never in this release): re-check the mode right before the
-        call (a missing helper counts as shadow: no send), then winix.set_state with the whole target."""
-        if self.room_mode(room) != ACTIVE:
+    async def _carry_out(self, room: Room, req: dict[str, Any], urgent: bool) -> None:
+        """An active room's send, outside the room's lock (room.sending is set; later steps wait, they don't stack).
+        1. the mode checked; 2. the cmd row appended (no dedupe; if writing it fails, that's logged and the send goes
+        ahead: the command matters more than its record, and a broken log helper must not stop every send);
+        3. under the room's lock, the last check (still `active`; no person's hold started meanwhile, unless urgent:
+        so the watchdog's fallback, a switch to shadow or a new hold always wins), the send recorded (last_request
+        only now) and the call started; 4. the result recorded under the lock again. ok: false or an error →
+        `send_failed` and its code; the next reports retry."""
+        dropped: str | None = "mode_changed"  # why nothing was sent (a local: exec_reason is only what's shown)
+        marked, ok, err = False, False, "error"
+        try:
+            if self.room_mode(room) == ACTIVE:
+                now = dt_util.now()
+                try:
+                    await self._log(room, cmd_entry(req, room.reason, int(now.timestamp())), key="cmd", now=now, dedupe=False)
+                except Exception as e:  # noqa: BLE001
+                    _LOGGER.warning("Air control: couldn't log the command for %s (sending it anyway): %s", room.conf.name, e)
+                call = None
+                async with room.lock:
+                    now = dt_util.now()
+                    held = room.exec.hold_until is not None and room.exec.hold_until > now and "mode" in req and not urgent
+                    if self.room_mode(room) != ACTIVE:
+                        dropped = "mode_changed"
+                    elif held:
+                        dropped = "held"
+                    else:
+                        dropped = None
+                        room.exec = mark_sent(room.exec, req, now, urgent=urgent)
+                        marked = True
+                        # started under the lock: it runs before any step waiting for the lock
+                        call = self.hass.async_create_background_task(self._call(room, req), f"air_control winix.set_state {room.conf.fan}")
+                if call is not None:
+                    ok, err = await call
+        except Exception:  # noqa: BLE001 - a failed send must not leave the room stuck "sending"
+            _LOGGER.exception("Air control: sending to %s failed", room.conf.name)
+        finally:
+            async with room.lock:
+                room.sending, room.sending_since = False, None
+                now = dt_util.now()
+                if dropped is not None and not marked:
+                    room.exec_reason = dropped
+                else:
+                    room.exec = send_done(room.exec, req, ok, now)
+                    if ok:
+                        room.sent_at, room.send_error = now, None
+                        self._count(room, now, "sent")
+                    else:
+                        room.exec_reason, room.send_error = "send_failed", err
+                        self._count(room, now, "send_failed")
+                self._store.async_delay_save(self._data, 10)
+                self._notify()
+
+    async def _call(self, room: Room, req: dict[str, Any]) -> tuple[bool, str | None]:
+        """winix.set_state with the whole target; (ok, error code). Its response: {entity_id: {ok, steps, error}}."""
+        try:
+            resp = await self.hass.services.async_call(
+                "winix", "set_state", {"entity_id": room.conf.fan, **req}, blocking=True, return_response=True
+            )
+        except Exception as err:  # noqa: BLE001 - e.g. the purifier is unavailable (nothing was sent)
+            _LOGGER.warning("Air control: winix.set_state for %s failed: %s", room.conf.name, err)
+            return False, type(err).__name__
+        r = (resp or {}).get(room.conf.fan) or {}
+        if r.get("ok"):
+            return True, None
+        return False, str(r.get("error") or "not_ok")
+
+    async def _notify_budget(self, room: Room, req: dict[str, Any]) -> None:
+        """One passive note per budget incident (the executor reports a budget_hit once), if a target is set in
+        Configure → Notifications; otherwise only the plan sensor shows it."""
+        target = self.entry.options.get("notify") or ""
+        if not target.startswith("notify."):
             return
-        await self.hass.services.async_call(
-            "winix", "set_state", {"entity_id": room.conf.fan, **payload}, blocking=True, return_response=True
-        )
+        if "mode" in req:
+            name = "Auto" if req["mode"] == "auto" else SPEED_NAME[next(s for s in Speed if s and AIRFLOW.get(s) == req["airflow"])]
+            what = f"the {room.conf.name} purifier at {name}"
+        else:
+            name, what = "PlasmaWave off", f"PlasmaWave off on the {room.conf.name} purifier"
+        if room.send_error:  # the last call failed: say that, not "changing back"
+            msg = f"Air control can't reach the {room.conf.name} purifier (Winix {room.send_error}). It stops sending {name} for an hour."
+        else:
+            msg = f"Air control can't keep {what}: it keeps changing back. It stops trying for an hour."
+        data: dict[str, Any] = {"title": "Air control", "message": msg}
+        if target.startswith("notify.mobile_app_"):
+            data["data"] = {"push": {"interruption-level": "passive"}}
+        try:
+            await self.hass.services.async_call("notify", target.split(".", 1)[1], data, blocking=True)
+        except Exception as err:  # noqa: BLE001 - a notification must never affect the purifier
+            _LOGGER.warning("Air control: the budget notification for %s failed: %s", room.conf.name, err)
 
     @callback
     def _notify(self) -> None:

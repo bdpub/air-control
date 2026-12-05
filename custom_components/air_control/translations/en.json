@@ -5,8 +5,8 @@
     },
     "step": {
       "user": {
-        "title": "Air control (shadow mode)",
-        "description": "Pick the purifiers to plan for. Shadow mode only shows what it would do; it never changes a purifier.",
+        "title": "Air control",
+        "description": "Pick the purifiers to plan for. Every room starts in shadow mode: Air control only shows what it would do. A room's mode helper (input_select.air_control_<room>) set to active lets Air control run that purifier.",
         "data": {
           "purifiers": "Purifiers",
           "bedrooms": "Purifiers in bedrooms (quiet at night)",
@@ -30,7 +30,8 @@
         "title": "Air control",
         "menu_options": {
           "rules": "Per-room rules (VOC burst)",
-          "add_purifier": "Add a purifier"
+          "add_purifier": "Add a purifier",
+          "notifications": "Notifications"
         }
       },
       "rules": {
@@ -56,6 +57,13 @@
           "name": "Room name",
           "pm25": "PM2.5 sensor for this room",
           "log": "Activity log helper (input_text, optional)"
+        }
+      },
+      "notifications": {
+        "title": "Air control: notifications",
+        "description": "Where Air control sends its own notes. Today there is one: when a purifier in an active room keeps changing back (Air control resent the same speed 4 times in an hour), or can't be reached, it stops sending that speed for an hour and says so, once per incident (until the purifier holds its target again). With none, only the room's plan sensor shows it.",
+        "data": {
+          "notify": "Notify action"
         }
       }
     }

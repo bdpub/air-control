@@ -9,9 +9,14 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
 from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
-from homeassistant.helpers.selector import BooleanSelector, EntitySelector, EntitySelectorConfig, TextSelector
+from homeassistant.helpers.selector import (
+    BooleanSelector, EntitySelector, EntitySelectorConfig, SelectOptionDict, SelectSelector, SelectSelectorConfig,
+    SelectSelectorMode, TextSelector,
+)
 
 from . import DOMAIN
+
+NO_NOTIFY = "none"
 
 
 def _area(hass, entity_id: str) -> str | None:
@@ -121,7 +126,25 @@ class AirControlOptionsFlow(OptionsFlow):
         self._bedroom: bool = False
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        return self.async_show_menu(step_id="init", menu_options=["rules", "add_purifier"])
+        return self.async_show_menu(step_id="init", menu_options=["rules", "add_purifier", "notifications"])
+
+    async def async_step_notifications(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Where Air control's own notes go (today: one when a purifier keeps changing back and it stops trying for
+        an hour). A notify action, or none (the plan sensor still shows it)."""
+        if user_input is not None:
+            pick = user_input.get("notify", NO_NOTIFY)
+            return self.async_create_entry(data={**self.config_entry.options, "notify": "" if pick == NO_NOTIFY else pick})
+        # notify.send_message needs notify entities as targets (it fails quietly without them): not offered
+        targets = sorted(f"notify.{s}" for s in self.hass.services.async_services_for_domain("notify") if s != "send_message")
+        current = self.config_entry.options.get("notify") or NO_NOTIFY
+        options = [SelectOptionDict(value=NO_NOTIFY, label="None (only the plan sensor shows it)")]
+        options += [SelectOptionDict(value=t, label=t) for t in targets]
+        if current != NO_NOTIFY and current not in targets:  # keep a target that isn't registered right now
+            options.append(SelectOptionDict(value=current, label=current))
+        schema = vol.Schema({
+            vol.Required("notify", default=current): SelectSelector(SelectSelectorConfig(options=options, mode=SelectSelectorMode.DROPDOWN)),
+        })
+        return self.async_show_form(step_id="notifications", data_schema=schema)
 
     async def async_step_rules(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Which rooms use "VOC burst" (Medium, at most 45 min), and which may also start it in daylight."""

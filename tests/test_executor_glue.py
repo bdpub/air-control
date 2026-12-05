@@ -1,7 +1,7 @@
-"""The executor in Home Assistant's test harness (shadow): it never calls winix.set_state; the plan sensor shows what
-it would send after two unsatisfied reports of the purifier; a person's change (e.g. from Apple Home) seen on two
-reports sets `hold_until`; a missing mode helper counts as shadow; in `active` rooms the rules take their alert from
-the room's *_alert sensor (in shadow they keep their own); and a replay of an evening PM2.5 burst."""
+"""The executor in Home Assistant's test harness, in shadow: it never calls winix.set_state; the plan sensor shows
+what it would send after two unsatisfied reports of the purifier; a person's change (e.g. from Apple Home) seen on two
+reports sets `hold_until`; a missing mode helper counts as shadow; legacy writes; and a replay of an evening PM2.5
+burst. Active rooms (sending): tests/test_send.py."""
 
 from __future__ import annotations
 
@@ -55,8 +55,8 @@ def _attrs(hass, plan: str = PLAN) -> dict:
     return dict(hass.states.get(plan).attributes)
 
 
-def test_this_release_never_sends():
-    assert coordinator.EXECUTOR_SENDS is False
+def test_sending_is_on_and_the_mode_is_the_only_gate():
+    assert coordinator.EXECUTOR_SENDS is True  # every shadow test below still asserts no winix.set_state call
 
 
 async def test_shadow_room_would_send_after_two_reports_and_a_person_starts_a_hold(hass, freezer):
@@ -95,8 +95,8 @@ async def test_shadow_room_would_send_after_two_reports_and_a_person_starts_a_ho
 
     diag = await async_get_config_entry_diagnostics(hass, entry)
     ex = diag["rooms"][LR["fan"]]["executor"]
-    assert ex["mode"] == "shadow" and ex["sends"] is False
-    assert ex["days"] == {"2026-12-04": {"would_send": 1, "holds": 1, "budget_hits": 0, "persons": 1, "legacy": 0, "reports": 8}}
+    assert ex["mode"] == "shadow" and ex["sends"] is True
+    assert ex["days"] == {"2026-12-04": {"would_send": 1, "holds": 1, "budget_hits": 0, "persons": 1, "legacy": 0, "reports": 8, "sent": 0, "send_failed": 0}}
     assert sends == []  # never sent
 
     # the hold survives a reload (after the store's delayed save: 10 s without another step)
@@ -127,34 +127,6 @@ async def test_missing_mode_helper_counts_as_shadow_and_off_does_nothing(hass, f
     await _later(hass, freezer, 30, preset=MAN, airflow="medium")
     assert _attrs(hass)["exec_reason"] == "waiting"
     assert sends == []
-
-
-async def test_active_room_takes_the_alert_sensor_and_still_sends_nothing(hass, freezer, caplog):
-    freezer.move_to("2026-12-04T18:00:00+00:00")
-    sends = async_mock_service(hass, "winix", "set_state")
-    async_mock_service(hass, "input_text", "set_value")
-    hass.states.async_set(LR["pm25"], "5")
-    hass.states.async_set(ALERT, "Very high")
-    hass.states.async_set(MODE, "shadow")
-    _fan(hass, AUTO, "low")
-    await _setup(hass)
-    await _later(hass, freezer, 60, preset=AUTO, airflow="low")
-    assert hass.states.get(PLAN).state == "Auto"  # shadow: the rules keep their own 1-hour mean (unchanged plans)
-
-    hass.states.async_set(MODE, "active")
-    await _later(hass, freezer, 60, preset=AUTO, airflow="low")
-    assert hass.states.get(PLAN).state == "Turbo" and _attrs(hass)["reason"] == "alert"  # active: the room's alert sensor
-    await _later(hass, freezer, 30, preset=AUTO, airflow="low")
-    assert _attrs(hass)["would_send"] == {"mode": "manual", "airflow": "turbo", "plasmawave": False}
-    assert sends == []  # EXECUTOR_SENDS is off in this release, also in active rooms
-    # nobody commands an active room's purifier in this release: said on the plan sensor, and warned once
-    assert _attrs(hass)["exec_reason"] == "sends_disabled"
-    assert [r.message for r in caplog.records if "never sends" in r.message] == [
-        "Air control: Living Room is set to active, but this release never sends: nothing commands its purifier. "
-        "Set it back to shadow"]
-    hass.states.async_set(MODE, "shadow")
-    await _later(hass, freezer, 30, preset=AUTO, airflow="low")
-    assert _attrs(hass)["exec_reason"] != "sends_disabled"
 
 
 async def test_a_legacy_write_from_the_activity_log_is_not_a_person(hass, freezer):

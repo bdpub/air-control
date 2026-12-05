@@ -35,7 +35,7 @@ def _kitchen_fan(hass):
 
 async def _to_add_room(hass, entry, bedroom=False):
     r = await hass.config_entries.options.async_init(entry.entry_id)
-    assert r["type"] is FlowResultType.MENU and r["menu_options"] == ["rules", "add_purifier"]
+    assert r["type"] is FlowResultType.MENU and r["menu_options"] == ["rules", "add_purifier", "notifications"]
     r = await hass.config_entries.options.async_configure(r["flow_id"], {"next_step_id": "add_purifier"})
     assert r["step_id"] == "add_purifier"
     r = await hass.config_entries.options.async_configure(r["flow_id"], {"purifier": "fan.winix_kitchen", "bedroom": bedroom})
@@ -85,3 +85,22 @@ async def test_rules_step_keeps_working(hass):
     assert r["step_id"] == "rules"
     r = await hass.config_entries.options.async_configure(r["flow_id"], {"voc_rooms": [], "voc_day_rooms": []})
     assert entry.options == {"voc_rooms": [], "voc_day_rooms": []}
+
+
+async def test_notifications_pick_a_notify_action_or_none(hass):
+    hass.services.async_register("notify", "mobile_app_phone", lambda call: None)
+    entry = _entry(hass, options={"voc_rooms": [LR["fan"]]})
+
+    async def pick(value: str):
+        r = await hass.config_entries.options.async_init(entry.entry_id)
+        r = await hass.config_entries.options.async_configure(r["flow_id"], {"next_step_id": "notifications"})
+        assert r["step_id"] == "notifications"
+        values = [o["value"] for o in r["data_schema"].schema["notify"].config["options"]]
+        assert values[0] == "none" and "notify.mobile_app_phone" in values
+        return await hass.config_entries.options.async_configure(r["flow_id"], {"notify": value})
+
+    r = await pick("notify.mobile_app_phone")
+    assert r["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == {"voc_rooms": [LR["fan"]], "notify": "notify.mobile_app_phone"}  # other options kept
+    await pick("none")
+    assert entry.options["notify"] == ""  # none: only the plan sensor shows it

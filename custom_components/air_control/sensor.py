@@ -1,4 +1,4 @@
-"""One plan sensor per room: what air control would set the purifier to, and why (shadow mode). One air change sensor
+"""One plan sensor per room: what air control would set the purifier to, and why (shadow), or sets it to (active). One air change sensor
 per monitor: what has just risen there (changes.py)."""
 
 from __future__ import annotations
@@ -94,12 +94,15 @@ class PlanSensor(SensorEntity):
             "voc_warming": bool(r.voc_warm_until and r.voc_warm_until > dt_util.now()),
             "advice": advice_of(r.state) or None,
             "co2_sensor": r.conf.co2,
-            # the executor (executor.py), in shadow: the last request it would have sent ({on?, mode, airflow?,
-            # plasmawave} as for winix.set_state, or None) and when, a person's hold, and the last step's reason code
+            # the executor (executor.py): the last request it decided ({on?, mode, airflow?, plasmawave} as for
+            # winix.set_state, or None; in shadow it would have sent it) and when, a person's hold, the last step's reason
+            # code; in active rooms also the last call that returned ok and the last call's error code (until one works)
             "would_send": r.would_send,
             "would_send_at": r.would_send_at.isoformat() if r.would_send_at else None,
             "hold_until": r.exec.hold_until.isoformat() if r.exec.hold_until else None,
             "exec_reason": r.exec_reason,
+            "sent_at": r.sent_at.isoformat() if r.sent_at else None,
+            "send_error": r.send_error,
             # the end of the last completed step (seeded at start), at most ~2 min old while Air control is healthy
             # (the watchdog automation takes an `active` room over at 10 min)
             "heartbeat": r.heartbeat.isoformat() if r.heartbeat else None,
