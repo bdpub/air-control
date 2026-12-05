@@ -37,7 +37,8 @@ class PlanSensor(SensorEntity):
     _attr_options = OPTIONS
     _attr_icon = "mdi:air-purifier"
     # the baseline moves every minute; keep it out of the recorder (it's for the live view and the log entries)
-    _unrecorded_attributes = frozenset({"voc_base", "voc_warming"})
+    # heartbeat: the watchdog's sign of life, also kept out of the stored attributes
+    _unrecorded_attributes = frozenset({"voc_base", "voc_warming", "heartbeat"})
 
     def __init__(self, coord: AirControl, room: Room) -> None:
         self._coord, self._room = coord, room
@@ -99,6 +100,9 @@ class PlanSensor(SensorEntity):
             "would_send_at": r.would_send_at.isoformat() if r.would_send_at else None,
             "hold_until": r.exec.hold_until.isoformat() if r.exec.hold_until else None,
             "exec_reason": r.exec_reason,
+            # the end of the last completed step (seeded at start), at most ~2 min old while Air control is healthy
+            # (the watchdog automation takes an `active` room over at 10 min)
+            "heartbeat": r.heartbeat.isoformat() if r.heartbeat else None,
         }
 
 

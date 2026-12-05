@@ -178,3 +178,14 @@ room back to `shadow`.
 **In `active` rooms** (implemented, not used yet): the rules take their PM2.5 alert from the room's
 `sensor.<monitor>_pm2_5_alert` (High / Very high; the sensor that sends the push), and rule 0b (switched off → back
 on) is left to the executor. In `shadow` rooms the plans are unchanged.
+
+### Heartbeat for the watchdog (v0.10.0-beta.2)
+Each plan sensor has a `heartbeat` attribute (ISO time): the end of the last room step that completed, seeded when
+Air control starts (so a room whose step never completes after a restart still goes stale). An error in the executor
+doesn't stop it; a room step that fails does. It moves on at most once a minute (steps also run on every sensor change
+and purifier report), so a healthy room's heartbeat is at most ~2 minutes old. It is in `_unrecorded_attributes`
+(left out of the stored copy), but each change is still a recorder row: about one a minute per plan sensor.
+The watchdog (an automation in the owner's Home Assistant set-up, not part of this integration) takes a room in
+`active` mode over when its heartbeat is 10 minutes old, missing, or its plan sensor has been unavailable for 10
+minutes, and still is 90 s later: it sets the room to `fallback`, logs a `cmd` row with `by: "watchdog"`, puts the
+purifier on Winix Auto with PlasmaWave off, and tells the owner whether the purifier confirmed it.

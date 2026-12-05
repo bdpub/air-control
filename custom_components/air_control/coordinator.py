@@ -62,6 +62,11 @@ EXECUTOR_SENDS = False
 EXEC_DAYS = 7  # per-day executor counters kept for diagnostics
 ALERT_ON = ("High", "Very high")  # the room's *_alert sensor: urgent (and, in active rooms, the rules' alert)
 LEGACY_KEEP = timedelta(minutes=10)  # legacy cmd rows kept for matching changes (within 3 min, executor.py)
+# The watchdog (an HA automation) takes an `active` room over when its plan sensor's `heartbeat` is 10 min old. Stamped
+# at the end of every room step that didn't raise, but moved on at most once a minute (steps also run on every sensor
+# change and purifier report; each attribute change is a recorder row, unrecorded attributes included). Seeded when
+# the coordinator starts, so a room whose step never completes after a restart still goes stale.
+HEARTBEAT_EVERY = timedelta(minutes=1)
 COUNTERS = ("would_send", "holds", "budget_hits", "persons", "legacy", "reports")
 
 
@@ -101,6 +106,7 @@ class Room:
     exec_days: dict[str, dict[str, int]] = field(default_factory=dict)
     legacy: list[LegacyCmd] = field(default_factory=list)  # recent cmd rows of the legacy writers (shadow), not persisted
     warned_active: bool = False
+    heartbeat: datetime | None = None  # the end of the last room step that completed (see HEARTBEAT_EVERY)
 
 
 @dataclass
@@ -248,6 +254,9 @@ class AirControl:
         self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, f"air_control.{entry.entry_id}")
         self._unsubs: list[CALLBACK_TYPE] = []
         self._listeners: list[Callable[[], None]] = []
+        started = dt_util.now()
+        for room in self.rooms.values():  # the watchdog's sign of life exists from the start (see HEARTBEAT_EVERY)
+            room.heartbeat = started
 
     # ---------- lifecycle ----------
     async def async_load(self) -> None:
@@ -545,6 +554,10 @@ class AirControl:
         except Exception:  # noqa: BLE001 - never let it stop the plans
             _LOGGER.exception("Air control: the executor failed for %s", room.conf.name)
         self._store.async_delay_save(self._data, 10)
+        # the step completed (the executor's own errors are caught above and don't stop this; a failed step never
+        # gets here): the watchdog's sign of life
+        if room.heartbeat is None or now - room.heartbeat >= HEARTBEAT_EVERY:
+            room.heartbeat = now
         self._notify()  # every evaluation: the plan sensors show the current floor, baseline, warm-up and advice
 
     @callback

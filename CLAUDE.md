@@ -12,6 +12,8 @@ data (rooms, people, phones, addresses) in code, tests or docs; house details li
 - The executor (`executor.py`, v0.10) runs in shadow: it records `would_send`, holds and budget hits, and never calls
   `winix.set_state` while `EXECUTOR_SENDS` is False in `coordinator.py` (a test asserts it). Turning it on is
   migration step 5 of the executor design (v4.1), with the `cmd` row and the budget notification still to build.
+- The plan sensor's `heartbeat` (0.10.0-beta.2) is what the watchdog automation (home-assistant
+  `tools/air-watchdog.ts`) watches: keep it stamped only at the end of a completed room step.
 - Don't change what gets logged, or how, without talking it through with the owner first.
 
 ## Design principles
