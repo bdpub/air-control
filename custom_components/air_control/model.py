@@ -28,6 +28,7 @@ class RoomObs:
     fan_available: bool = True
     fan_on: bool = True
     fan_off_age_s: float = 0  # how long it has been off (when fan_on is False)
+    keep_on: bool = True  # rule 0b (switched off -> back on); False in `active` rooms, where the executor holds off 30 min
     fan_speed: Speed | None = None  # what the purifier reports (AUTO when in its own Auto mode)
     voc: float | None = None  # VOC index in the room (AirGradient), None if unknown
     brightness: float | None = None  # the purifier's light sensor; None if unknown

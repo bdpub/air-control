@@ -88,6 +88,14 @@ def test_switched_off_purifier_comes_back_on():  # 22. fan_off
     assert d.turn_on and d.target == H
 
 
+def test_in_active_rooms_off_is_left_to_the_executor():
+    # rule 0b is skipped (the executor holds a person's off for 30 min); the target still follows the readings
+    assert decide(snap(3, fan_on=False, fan_off_age_s=600, keep_on=False), state(A))[0] is None
+    _, st = decide(snap(30, fan_on=False, fan_off_age_s=600, keep_on=False), state(A))
+    d, st = decide(snap(30, now=at(14, 1), fan_on=False, fan_off_age_s=660, keep_on=False), st)
+    assert d.target == H and d.reason.code == "raise" and not d.turn_on and st.speed == H
+
+
 def test_alert_forces_turbo_and_blocks_step_down():  # 19. alert_overrides_caps
     d, _ = decide(snap(20, now=at(2), is_bedroom=True, alert=True), state(M, now=at(2)))
     assert d.target == T and d.reason.code == "alert"

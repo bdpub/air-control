@@ -3,7 +3,8 @@
 `decide(snapshot, state, cfg)` returns (decision or None, new state). The integration calls it on every reading,
 every 15 minutes and on start, applies the decision, and persists the state. Rule order (first match wins):
 
-0. purifier unavailable -> nothing; switched off for fan_off_s -> back on (at the current target)
+0. purifier unavailable -> nothing; switched off for fan_off_s -> back on (at the current target; not in `active`
+   rooms, where the executor holds a person's off for 30 min)
 1. room sensor unknown or stale -> back to Winix Auto (fail toward quiet and safe)
 2. PM2.5 alert active (1-hour mean, see alerts.py) -> Turbo at once, no step-down while it lasts
 3. target band from the 1-minute reading: Medium >= 15, High >= 25, Turbo >= 37.5
@@ -141,8 +142,9 @@ def _decide(snap: Snapshot, state: RoomState, cfg: Config, fl: FloorConfig) -> t
         state = replace(state, entered_for=floor_why)  # the floor is now what holds this speed (e.g. after PM2.5 cleared)
     target = max(target, floor)
 
-    # 0b. switched off -> back on at the target (purifiers are kept on)
-    if not room.fan_on:
+    # 0b. switched off -> back on at the target (purifiers are kept on). Not in `active` rooms: there the executor
+    # respects a person's off for 30 min (executor.py), and this rule would repeat "turned back on" plans meanwhile
+    if not room.fan_on and room.keep_on:
         if room.fan_off_age_s < cfg.fan_off_s:
             return None, state
         return Decision(target, Reason("fan_off"), turn_on=True), state.at(target, now)

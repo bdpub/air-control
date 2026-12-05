@@ -5,7 +5,8 @@ Purifier speeds and air-quality alerts for Home Assistant, as small pure Python 
 **Status: step 2 of 6, shadow mode.** Installable from the Marketplace (custom repository, Integration). It
 observes each room's PM2.5 and purifier, decides with the pure modules, shows its plan (one sensor per room:
 "<room> air control plan", with the reason and its source) and appends **plan** entries to the room's activity log,
-but **never sends a command**: the existing automations stay in charge. Active mode comes room by room later.
+but **never sends a command**: the existing automations stay in charge. Since v0.10 the executor runs too, in shadow
+(below): it records what it would send to each purifier. Active mode comes room by room later.
 
 ### Set up
 1. Marketplace → *Add from a GitHub link* → this repo, category Integration → download → restart Home Assistant.
@@ -30,6 +31,7 @@ but **never sends a command**: the existing automations stay in charge. Active m
 | `alerts.py` | `evaluate(value, now, state, tiers)`: whether and how to notify; PM2.5 and CO₂ tiers |
 | `stats.py` | time-weighted mean (the 1-hour PM2.5 mean for alerts) |
 | `changes.py` | air changes: a reading that has just risen sharply at a monitor (VOC, PM2.5, CO₂, NOx) |
+| `executor.py` | the executor: the rules' target vs what the purifier reports → what to send, holds, budget (in shadow: recorded only) |
 | `entries.py` | decisions and observations → append-only log entries of codes and numbers (`{"t":"plan","req":"turbo","pm":105,…}`, `{"t":"obs","what":"voc",…}`, ≤ 255 characters; the dashboard card words them) |
 | `coordinator.py` | the only module with timing and I/O: observe, call `rules`/`alerts`, record (shadow) |
 | `sensor.py`, `config_flow.py` | the plan and air change sensors; set-up in the UI |
@@ -129,3 +131,50 @@ room changed first or at the same time). Entries are never rewritten: the second
 When the change ends by decaying, one more entry says it is back to normal (ISA-18.2 style: `{"t":"obs","what":"voc",
 "dir":"down","from":<peak>,"to":<now>,"since":<the rise's since>,"at":…}`), once, also across restarts. A change still
 high at 60 min writes nothing more: it isn't back to normal, and the level's own caution or alert takes over.
+
+### Executor (shadow) (v0.10.0)
+**What it is:** the part that will carry out the plan: it compares the rules' target with what the purifier reports
+and decides what to send (`winix.set_state`, from the bdpub Winix fork). In this release it **sends nothing**
+(`EXECUTOR_SENDS = False` in `coordinator.py`, with a test); it records what it would do, so a few days of real
+reports show how often it would act before any room is switched to `active`. Design: the slim executor (v4.1) in the
+owner's home-assistant docs; `executor.py` is pure, with table tests in `tests/test_executor.py`.
+
+**Mode per room:** `input_select.air_control_<room>` (from the purifier's id: `fan.winix_living_room` →
+`input_select.air_control_living_room`): `shadow` and `active` run the executor, `off` and `fallback` don't. A missing
+or unknown helper counts as `shadow`. In this release `active` also only records.
+
+| Rule | |
+|---|---|
+| Report | a new `last_reported` on the fan entity (each poll, also when nothing changed); steps on sensor changes aren't reports |
+| Satisfied | target Auto: in Auto (any airflow). Medium/High/Turbo: in Manual at exactly that airflow, or in Winix's Auto at that airflow or more. Always on, PlasmaWave off |
+| Send | the last two reports both unsatisfied (since the last send or baseline), no hold (or an alert), ≥ 60 s since the last send, budget left: the whole target (`{mode: auto, plasmawave: false}` / `{mode: manual, airflow, plasmawave: false}`, plus `on: true` when off) |
+| Ours | a report equal to the last whole-target request (at any age; not after `{plasmawave: false}` alone), or, until the first report that fully matches it, one whose every field is the request's or the value before (a half-updated report; airflow may differ only when both are Auto) |
+| A person | a change that isn't ours in on/off, preset or PlasmaWave, or in airflow while Manual, seen on two reports → a 30-min hold (none while the room's PM2.5 alert is High or Very high, which also overrides a hold). Off is held 30 min, then the target with `on: true`. PlasmaWave alone starts no hold; during a hold, PlasmaWave on gets `{plasmawave: false}` alone. Winix's own Auto moving its airflow is not a person |
+| Budget | at most 4 resends of the same request an hour (not ladder steps, not the first send after a person); the next is a `budget_hit`, once. A resend also needs a report ≥ 60 s after the send |
+| Baseline | after a restart, an unavailable spell or a mode change, two new reports before acting; a mode change also clears pending, hold and budget |
+
+**Where to see it:** the plan sensor's attributes `would_send` (the last request it would have sent, as for
+`winix.set_state`, or none), `would_send_at`, `hold_until`, `exec_reason` (the last step's code: `satisfied`,
+`waiting`, `checking`, `hold`, `spacing`, `budget`, `baseline`, `unavailable`, `off`, `fallback`, `would_repeat`,
+`legacy`, `sends_disabled`; a send: `two_reports`, `resend`, `urgent`, `hold_ended`, `plasmawave`; `person` when a
+hold starts). Diagnostics add per-day counters for the last 7 days (`would_send`, `holds`, `budget_hits`, `persons`,
+`legacy`, `reports`) and the executor's state. No new log rows, no change to the plan rows. The state (hold, last
+request, budget) is kept across restarts.
+
+**Shadow and the legacy automation:** in shadow the legacy automation still moves the purifiers. Its writes are
+recognised from its `cmd` rows in the room's activity log (`by` anything but `air_control`/`watchdog`, e.g.
+`pm25_auto` or `Air quality alerts`; `req` compared lower-case): a change matching a row logged within 3 min either
+side counts as `legacy`, not a person (no hold), and nothing is recorded against it until the rules' target changes.
+A would-send never applies in shadow, so the same one isn't recorded again (`would_repeat`) until the target changes,
+a person's change intervenes or a report satisfies it: **resends and the budget go unused in shadow**; their first
+real exercise is the first `active` room. What to expect per room and day: `reports` ≈ 2,800 (a poll every 30 s);
+`persons`/`holds` only for what people did; `legacy` ≈ the legacy automation's `cmd` rows; `would_send` single
+digits on a quiet day; `budget_hits` 0.
+
+**`active` in this release:** nothing commands the purifier (the legacy automation stands aside, the executor doesn't
+send, no watchdog yet). Air control logs a warning and the plan sensor shows `exec_reason: sends_disabled`; set the
+room back to `shadow`.
+
+**In `active` rooms** (implemented, not used yet): the rules take their PM2.5 alert from the room's
+`sensor.<monitor>_pm2_5_alert` (High / Very high; the sensor that sends the push), and rule 0b (switched off → back
+on) is left to the executor. In `shadow` rooms the plans are unchanged.

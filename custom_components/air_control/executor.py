@@ -1,0 +1,478 @@
+"""The executor: the rules' target vs. what the purifier reports -> what to send. Pure: no clock, no I/O, no Home Assistant.
+
+Design: home-assistant docs/air-control-executor-v4.md (v4.1 with the v4.2 amendments) §3–§4, §6. One `step(...)` per Air control step returns
+(new state, action); the coordinator records the action (shadow) or carries it out (active, a later release).
+
+- A **report** is a new `last_reported` on the fan entity (Home Assistant's poll, even when nothing changed). Steps
+  run on sensor changes too; those aren't reports.
+- **Satisfied:** target Auto = in Auto (any airflow; Winix's Auto is in charge). Target Medium/High/Turbo = in Manual
+  at exactly that airflow, or in Winix's Auto at that airflow or more ("at least"). Always: on, PlasmaWave off.
+- **Send** when the last two reports (since the last send or baseline) are both unsatisfied for the current target,
+  no hold (or `urgent`), >= 60 s since the last send (a resend: also a report >= 60 s after the send, so a sensor
+  step just before the poll that shows the command doesn't resend it), and the budget allows: the whole target
+  (Auto -> {mode: auto, plasmawave: false}; X -> {mode: manual, airflow: x, plasmawave: false}; `on: true` when off).
+- **Pending** ends at the first report that fully matches the request; until then a report is ours if every field
+  equals the request or its value before the send (a half-updated report; airflow may differ only when the request
+  and the report are both Auto). A report equal to the last whole-target request is ours at any age (a late poll;
+  after a restart); not after a `{plasmawave: false}` alone, which almost every later report would match.
+- **A person** = a change that isn't ours in on/off, preset or PlasmaWave, or in airflow while Manual (before or
+  after), seen on two reports -> a 30-minute hold (no sends unless `urgent`; while urgent no hold is started).
+  Switched off: held 30 min, then the target with `on: true`. A PlasmaWave-only change starts no hold; during a hold,
+  PlasmaWave on gets `{plasmawave: false}` alone. Winix's own Auto moving its airflow is not a person.
+- **Budget:** at most 4 resends of the same request an hour (ordinary ladder steps don't count, nor the first send
+  after a person's change); the next one is refused once as `budget_hit`, then nothing for that request until the
+  hour since the oldest of those resends is over.
+- **Baselines:** after a restart, an unavailable spell, or a change of the room's mode, the first report is a
+  baseline (no change is judged against what came before) and two reports are needed before acting. A mode change
+  also starts from a clean state (no pending, hold, request or budget).
+- Modes (`input_select.air_control_<room>`): `active` and `shadow` run the executor (shadow only records), `off` and
+  `fallback` don't (nobody / the watchdog commands the purifier).
+- **Shadow only** (the legacy automation still writes; a would-send never applies): a change that isn't ours, matching
+  a legacy `cmd` row (`by` not air_control/watchdog; `req` compared lower-case) first reported within 3 min either
+  side of the row, is the **legacy** writer's: no person, no hold, a baseline, and nothing recorded against it until
+  the rules' target changes. The same would-send isn't recorded again (`would_repeat`) until the target changes, a
+  person's change intervenes, or a report satisfies it; so resends and the budget go unused in shadow.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+from .model import Speed
+
+ACTIVE, SHADOW, OFF, FALLBACK = "active", "shadow", "off", "fallback"
+MODES = (SHADOW, OFF, ACTIVE, FALLBACK)
+AUTO, MANUAL, SLEEP = "auto", "manual", "sleep"
+AIRFLOW = {Speed.MEDIUM: "medium", Speed.HIGH: "high", Speed.TURBO: "turbo"}
+_RANK = {"sleep": 0, "low": 1, "medium": 2, "high": 3, "turbo": 4}
+
+
+@dataclass(frozen=True)
+class ExecConfig:
+    spacing_s: float = 60  # at least this long between two sends
+    hold_s: float = 30 * 60  # a person's change is respected this long (also "off")
+    budget: int = 4  # resends of the same request ...
+    budget_window_s: float = 3600  # ... per this window
+
+
+EXEC = ExecConfig()
+
+
+@dataclass(frozen=True)
+class Report:
+    """What one report of the purifier says (the fields the executor compares)."""
+
+    on: bool
+    preset: str | None  # auto | manual | sleep | None (unknown)
+    airflow: str | None  # sleep | low | medium | high | turbo | None
+    plasmawave: bool | None  # None: unknown (Sleep doesn't say)
+
+
+@dataclass(frozen=True)
+class FanObs:
+    """The purifier as observed at this step. `reported_at` is the fan entity's `last_reported`."""
+
+    available: bool
+    reported_at: datetime | None = None
+    on: bool = True
+    preset: str | None = None
+    airflow: str | None = None
+    plasmawave: bool | None = None
+
+    def report(self) -> Report:
+        return Report(self.on, self.preset, self.airflow, self.plasmawave)
+
+
+def parse_preset(preset_mode: str | None) -> tuple[str | None, bool | None]:
+    """The Winix fork's preset_mode -> (preset, PlasmaWave): "Auto (PlasmaWave off)" -> ("auto", False)."""
+    p = (preset_mode or "").strip().lower()
+    for preset in (AUTO, MANUAL, SLEEP):
+        if p.startswith(preset):
+            return preset, (None if preset == SLEEP else "plasmawave off" not in p)
+    return None, None
+
+
+@dataclass(frozen=True)
+class ExecState:
+    """What the executor remembers for one room (persisted with the room)."""
+
+    mode: str = ""  # the room's mode at the last step ("" before the first)
+    last_reported: datetime | None = None  # the last report seen
+    prev: Report | None = None  # that report (None: the next report is a baseline)
+    recent: tuple[Report, ...] = ()  # the last two reports since the last send or baseline
+    cand: Report | None = None  # a change that isn't ours, seen on one report (a person's if the next confirms it)
+    cand_from: Report | None = None  # what it changed from
+    last_request: dict[str, Any] | None = None  # what we sent (or, in shadow, would have sent) last
+    sent_at: datetime | None = None
+    before: Report | None = None  # the report before that send (a half-updated report mixes the two)
+    pending: bool = False
+    hold_until: datetime | None = None
+    resends: tuple[tuple[datetime, str], ...] = ()  # resends of the same request (for the budget)
+    budget_key: str = ""  # the request the budget stopped, until budget_until
+    budget_until: datetime | None = None
+    person_at: datetime | None = None  # the last person's change (a send after it is not a resend)
+    cand_at: datetime | None = None  # when the change in `cand` was first reported
+    unmet: bool = False  # shadow: no report has satisfied the target since the last would-send (don't repeat it)
+    legacy_target: int | None = None  # shadow: the target when the legacy automation last moved the purifier
+
+
+@dataclass(frozen=True)
+class LegacyCmd:
+    """A legacy writer's `cmd` row in the room's activity log (shadow only): `req` lower-case, `at` when logged."""
+
+    req: str
+    at: datetime
+
+
+LEGACY_WINDOW_S = 180  # a change first reported within 3 min either side of a legacy cmd row is the legacy writer's
+OWN_WRITERS = ("air_control", "watchdog")
+
+
+def legacy_from_row(value: str | None) -> LegacyCmd | None:
+    """A legacy writer's cmd row from an activity-log value, e.g. {"t":"cmd","req":"high",...,"by":"pm25_auto",
+    "at":1796442300} or the alert script's {"t":"cmd","req":"Turbo",...,"by":"Air quality alerts",...}; else None."""
+    try:
+        e = json.loads(value or "")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(e, dict) or e.get("t") != "cmd" or not e.get("req") or not e.get("by") or e["by"] in OWN_WRITERS:
+        return None
+    if not isinstance(e.get("at"), (int, float)):
+        return None
+    return LegacyCmd(str(e["req"]).lower(), datetime.fromtimestamp(e["at"], tz=timezone.utc))
+
+
+@dataclass(frozen=True)
+class Action:
+    """What the executor does now. kind: none | send | hold_started | budget_hit. reason: a code (see step()).
+    `person`: a person's change was confirmed at this step (also when `urgent` started no hold); `legacy`: a change
+    by the legacy automation was confirmed (shadow); `report`: this step took in a new report."""
+
+    kind: str
+    reason: str
+    payload: dict[str, Any] | None = None
+    until: datetime | None = None
+    person: bool = False
+    legacy: bool = False
+    report: bool = False
+
+
+def satisfied(target: Speed, r: Report) -> bool:
+    if not r.on or r.plasmawave is True:
+        return False
+    if target == Speed.AUTO:
+        return r.preset == AUTO
+    want = AIRFLOW[target]
+    if r.preset == MANUAL:
+        return r.airflow == want
+    if r.preset == AUTO:
+        return _RANK.get(r.airflow or "", -1) >= _RANK[want]
+    return False
+
+
+def request_for(target: Speed, r: Report) -> dict[str, Any]:
+    req: dict[str, Any] = {"on": True} if not r.on else {}
+    if target == Speed.AUTO:
+        req.update({"mode": AUTO, "plasmawave": False})
+    else:
+        req.update({"mode": MANUAL, "airflow": AIRFLOW[target], "plasmawave": False})
+    return req
+
+
+def _key(req: dict[str, Any]) -> str:
+    """The request, for "the same request again" (switching on doesn't make it a different one)."""
+    if "mode" not in req:
+        return "plasmawave_off"
+    return req["mode"] if req["mode"] == AUTO else f"{req['mode']}:{req['airflow']}"
+
+
+def matches(req: dict[str, Any], r: Report) -> bool:
+    """The report shows the whole request (we never request off, so it must be on)."""
+    if not r.on:
+        return False
+    if "mode" in req and r.preset != req["mode"]:
+        return False
+    if "airflow" in req and r.airflow != req["airflow"]:
+        return False
+    return "plasmawave" not in req or r.plasmawave == req["plasmawave"]
+
+
+def legacy_matches(req: str, r: Report) -> bool:
+    """The report shows what a legacy cmd row asked for (auto | low/medium/high/turbo | plasmawave_off)."""
+    if not r.on:
+        return False
+    if req == AUTO:
+        return r.preset == AUTO
+    if req == "plasmawave_off":
+        return r.plasmawave is False
+    return req in _RANK and r.preset == MANUAL and r.airflow == req
+
+
+def _by_legacy(r: Report, first_seen: datetime | None, legacy: tuple[LegacyCmd, ...]) -> bool:
+    if first_seen is None:
+        return False
+    return any(legacy_matches(c.req, r) and abs((first_seen - c.at).total_seconds()) <= LEGACY_WINDOW_S for c in legacy)
+
+
+def _ours(st: ExecState, r: Report) -> bool:
+    # equal to the last request, at any age: only for a whole target (a {plasmawave: false} alone would match almost
+    # every later report, a person's changes included)
+    if st.last_request is not None and "mode" in st.last_request and matches(st.last_request, r):
+        return True
+    if not (st.pending and st.last_request is not None and st.before is not None):
+        return False
+    req, b = st.last_request, st.before
+    return (
+        r.on in (True, b.on)
+        and r.preset in (req.get("mode", b.preset), b.preset)
+        and (r.airflow in (req.get("airflow", b.airflow), b.airflow) or (req.get("mode") == AUTO and r.preset == AUTO))
+        and r.plasmawave in (req.get("plasmawave", b.plasmawave), b.plasmawave)
+    )
+
+
+def changed(a: Report, b: Report) -> set[str]:
+    """What a person could have changed: on/off, preset, PlasmaWave; airflow only while Manual (before or after)."""
+    out = {f for f in ("on", "preset", "plasmawave") if getattr(a, f) != getattr(b, f)}
+    if MANUAL in (a.preset, b.preset) and a.airflow != b.airflow:
+        out.add("airflow")
+    return out
+
+
+def _forget_reports(st: ExecState) -> ExecState:
+    """The next new report is a baseline (last_reported stays: the report already seen isn't counted again)."""
+    return replace(st, prev=None, recent=(), cand=None, cand_from=None)
+
+
+def restarted(st: ExecState) -> ExecState:
+    """After Air control starts: the hold, the last request and the budget are kept; the next new report is a
+    baseline, and two reports are needed before acting."""
+    return _forget_reports(st)
+
+
+def _on_report(
+    st: ExecState, r: Report, at: datetime, mode: str, legacy: tuple[LegacyCmd, ...]
+) -> tuple[ExecState, str]:
+    """Take in one report: end pending, track a change that isn't ours.
+    Returns "" | "person" | "plasmawave" | "legacy" (shadow: the change matches a legacy cmd row)."""
+    kind = ""
+    ours = _ours(st, r)
+    if st.pending and st.last_request is not None and matches(st.last_request, r):
+        st = replace(st, pending=False)
+    cand, cand_from, cand_at = st.cand, st.cand_from, st.cand_at
+    recent = (*st.recent, r)[-2:]
+    if st.prev is None:  # a baseline: nothing to compare with
+        cand = cand_from = cand_at = None
+    elif cand is not None and cand_from is not None:  # second report after a change that wasn't ours
+        diff = set() if ours else changed(cand_from, r)
+        if diff and mode == SHADOW and _by_legacy(r, cand_at, legacy):
+            kind, recent = "legacy", (r,)  # the legacy writer's: no hold, no person; a baseline
+        elif diff:
+            kind = "plasmawave" if diff == {"plasmawave"} else "person"
+        cand = cand_from = cand_at = None
+    elif not ours and changed(st.prev, r):
+        cand, cand_from, cand_at = r, st.prev, at
+    return replace(st, last_reported=at, prev=r, recent=recent, cand=cand, cand_from=cand_from, cand_at=cand_at), kind
+
+
+def step(
+    st: ExecState,
+    target: Speed,
+    urgent: bool,
+    fan: FanObs,
+    mode: str,
+    now: datetime,
+    cfg: ExecConfig = EXEC,
+    legacy: tuple[LegacyCmd, ...] = (),
+) -> tuple[ExecState, Action]:
+    """One executor step. Reasons: off | fallback (the mode) · unavailable · baseline (waiting for reports) ·
+    checking (a change that isn't ours, waiting for the next report) · hold · satisfied · waiting (one unsatisfied
+    report) · spacing · budget · would_repeat (shadow: the same would-send again, not recorded) · legacy (shadow: the
+    legacy automation moved the purifier; nothing recorded against that until the target changes); a send:
+    two_reports · resend · urgent (through a hold) · hold_ended · plasmawave (alone, during a hold); hold_started:
+    person; budget_hit: budget. `legacy`: the legacy automation's cmd rows (shadow only)."""
+    new = fan.available and fan.reported_at is not None and fan.reported_at != st.last_reported and mode not in (OFF, FALLBACK)
+    st, act = _step(st, target, urgent, fan, mode, now, cfg, legacy)
+    return st, replace(act, report=new)
+
+
+def _step(
+    st: ExecState,
+    target: Speed,
+    urgent: bool,
+    fan: FanObs,
+    mode: str,
+    now: datetime,
+    cfg: ExecConfig,
+    legacy: tuple[LegacyCmd, ...],
+) -> tuple[ExecState, Action]:
+    if mode != st.mode:  # entering active, leaving fallback, ...: a baseline from a clean state
+        st = ExecState(mode=mode, last_reported=st.last_reported)
+    if mode in (OFF, FALLBACK):
+        return st, Action("none", mode)
+    if not fan.available:  # nothing sent, nothing judged; the first report after it returns is a baseline
+        return _forget_reports(st), Action("none", "unavailable")
+
+    hold_ended = st.hold_until is not None and now >= st.hold_until
+    if hold_ended:
+        st = replace(st, hold_until=None)
+    if st.budget_until is not None and now >= st.budget_until:
+        st = replace(st, budget_key="", budget_until=None)
+    window = timedelta(seconds=cfg.budget_window_s)
+    st = replace(st, resends=tuple(x for x in st.resends if now - x[0] < window))
+
+    person = was_legacy = False
+    if fan.reported_at is not None and fan.reported_at != st.last_reported:
+        st, kind = _on_report(st, fan.report(), fan.reported_at, mode, legacy)
+        was_legacy = kind == "legacy"
+        if was_legacy:
+            st = replace(st, legacy_target=int(target))
+        if kind == "person":
+            person = True
+            st = replace(st, person_at=now)
+            if not urgent:
+                until = now + timedelta(seconds=cfg.hold_s)
+                st = replace(st, hold_until=until, pending=False)
+                return st, Action("hold_started", "person", until=until, person=True)
+    st, act = _act(st, target, urgent, now, cfg, mode, person, hold_ended)
+    return st, replace(act, legacy=was_legacy)
+
+
+def _act(
+    st: ExecState, target: Speed, urgent: bool, now: datetime, cfg: ExecConfig, mode: str, person: bool, hold_ended: bool
+) -> tuple[ExecState, Action]:
+    if st.cand is not None:
+        return st, Action("none", "checking", person=person)
+    if not st.recent:
+        return st, Action("none", "baseline", person=person)
+    cur = st.recent[-1]
+    if st.legacy_target is not None:
+        # shadow: as the only writer, the purifier would still be where the legacy automation took it from, so a
+        # would-send against the legacy write says nothing; record again once the rules' target changes
+        if mode == SHADOW and st.legacy_target == target and st.cand is None:
+            return st, Action("none", "legacy", person=person)
+        st = replace(st, legacy_target=None)
+
+    if st.hold_until is not None and not urgent:
+        if cur.on and cur.plasmawave:
+            return _send(st, {"plasmawave": False}, lambda r: bool(r.on and r.plasmawave), now, cfg, "plasmawave", person, mode)
+        return st, Action("none", "hold", person=person)
+    if satisfied(target, cur):
+        return replace(st, unmet=False), Action("none", "satisfied", person=person)
+    why = "urgent" if st.hold_until is not None else "hold_ended" if hold_ended else "two_reports"
+    return _send(st, request_for(target, cur), lambda r: not satisfied(target, r), now, cfg, why, person, mode)
+
+
+def _send(
+    st: ExecState,
+    req: dict[str, Any],
+    unsatisfied: Callable[[Report], bool],
+    now: datetime,
+    cfg: ExecConfig,
+    why: str,
+    person: bool,
+    mode: str,
+) -> tuple[ExecState, Action]:
+    if len(st.recent) < 2 or not all(unsatisfied(r) for r in st.recent):
+        return st, Action("none", "waiting", person=person)
+    if st.sent_at is not None and (now - st.sent_at).total_seconds() < cfg.spacing_s:
+        return st, Action("none", "spacing", person=person)
+    key = _key(req)
+    # a resend: the same request again, with no person's change since the last send ("it keeps changing back")
+    resend = (
+        st.last_request is not None
+        and _key(st.last_request) == key
+        and not (st.person_at is not None and st.sent_at is not None and st.person_at > st.sent_at)
+    )
+    if resend and mode == SHADOW:
+        # a would-send never applies, so "still unsatisfied" says nothing about the purifier: record each target
+        # once, until the target changes, a person's change intervenes, or a report satisfies it
+        if st.unmet:
+            return st, Action("none", "would_repeat", person=person)
+        resend = False  # met since: a new would-send, not a resend (shadow leaves the budget unused)
+    if resend:
+        # the purifier must have had a report >= 60 s after the send to show it (not a step 2 s before that poll)
+        if st.last_reported is None or st.sent_at is None or (st.last_reported - st.sent_at).total_seconds() < cfg.spacing_s:
+            return st, Action("none", "spacing", person=person)
+        if st.budget_key == key:
+            return st, Action("none", "budget", person=person)
+        same = [t for t, k in st.resends if k == key]
+        if len(same) >= cfg.budget:
+            until = min(same) + timedelta(seconds=cfg.budget_window_s)
+            return replace(st, budget_key=key, budget_until=until), Action("budget_hit", "budget", until=until, person=person)
+    st = replace(
+        st,
+        last_request=req,
+        sent_at=now,
+        before=st.recent[-1],
+        pending=True,
+        recent=(),  # two new reports before judging (and sending) again
+        resends=(*st.resends, (now, key)) if resend else st.resends,
+        unmet=True,
+    )
+    return st, Action("send", "resend" if resend else why, payload=req, person=person)
+
+
+# ---- persistence (the coordinator stores this with the room) ----
+def _r2d(r: Report | None) -> dict[str, Any] | None:
+    return None if r is None else {"on": r.on, "preset": r.preset, "airflow": r.airflow, "plasmawave": r.plasmawave}
+
+
+def _d2r(d: dict[str, Any] | None) -> Report | None:
+    return None if d is None else Report(bool(d["on"]), d.get("preset"), d.get("airflow"), d.get("plasmawave"))
+
+
+def _t(v: datetime | None) -> str | None:
+    return v.isoformat() if v else None
+
+
+def _p(v: str | None) -> datetime | None:
+    return datetime.fromisoformat(v) if v else None
+
+
+def to_dict(st: ExecState) -> dict[str, Any]:
+    return {
+        "mode": st.mode,
+        "last_reported": _t(st.last_reported),
+        "prev": _r2d(st.prev),
+        "recent": [_r2d(r) for r in st.recent],
+        "cand": _r2d(st.cand),
+        "cand_from": _r2d(st.cand_from),
+        "last_request": st.last_request,
+        "sent_at": _t(st.sent_at),
+        "before": _r2d(st.before),
+        "pending": st.pending,
+        "hold_until": _t(st.hold_until),
+        "resends": [[_t(t), k] for t, k in st.resends],
+        "budget_key": st.budget_key,
+        "budget_until": _t(st.budget_until),
+        "person_at": _t(st.person_at),
+        "cand_at": _t(st.cand_at),
+        "unmet": st.unmet,
+        "legacy_target": st.legacy_target,
+    }
+
+
+def from_dict(d: dict[str, Any]) -> ExecState:
+    return ExecState(
+        mode=d.get("mode", ""),
+        last_reported=_p(d.get("last_reported")),
+        prev=_d2r(d.get("prev")),
+        recent=tuple(r for r in (_d2r(x) for x in d.get("recent", [])) if r is not None),
+        cand=_d2r(d.get("cand")),
+        cand_from=_d2r(d.get("cand_from")),
+        last_request=d.get("last_request"),
+        sent_at=_p(d.get("sent_at")),
+        before=_d2r(d.get("before")),
+        pending=bool(d.get("pending", False)),
+        hold_until=_p(d.get("hold_until")),
+        resends=tuple((datetime.fromisoformat(t), k) for t, k in d.get("resends", [])),
+        budget_key=d.get("budget_key", ""),
+        budget_until=_p(d.get("budget_until")),
+        person_at=_p(d.get("person_at")),
+        cand_at=_p(d.get("cand_at")),
+        unmet=bool(d.get("unmet", False)),
+        legacy_target=d.get("legacy_target"),
+    )
