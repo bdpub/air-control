@@ -7,7 +7,7 @@ import json
 import pytest
 
 from custom_components.air_control.alerts import Clear, Notify
-from custom_components.air_control.entries import MAX_LEN, alert_plan_entry, plan_entry, why
+from custom_components.air_control.entries import MAX_LEN, alert_plan_entry, cmd_entry, plan_entry, start_entry, why
 from custom_components.air_control.levels import DEFAULT
 from custom_components.air_control.model import Decision, Reason, Speed
 
@@ -71,3 +71,40 @@ def test_floor_entries_carry_the_readings():
     assert c["why"] == "voc_clear" and c["voc"] == 105 and "pm" not in c
     v = json.loads(plan_entry(Decision(Speed.AUTO, Reason("voc_vent", 240)), 1))
     assert v["why"] == "voc_vent"
+
+
+# ---------- 0.10.0-beta.4: ms `at`, `cid` on cmd rows, start rows (M2, M6) ----------
+CID = "01KCZ8W7Q2M3N4P5R6S7T8V9WX"  # a Home Assistant context id (ULID: 26 characters)
+LONGEST = {  # the longest realistic versions: two-digit parts everywhere, a fork's beta of a beta-numbered upstream
+    "ha": "2026.12.10", "air_control": "0.10.10-beta.10", "winix": "2.0.10-bd.10-beta.10", "card": "0.25.10-beta.10",
+    "swipe": "1.16.10-bd.10-beta.10",
+}
+
+
+def test_a_start_row_with_the_longest_realistic_versions_fits_whole():
+    s = start_entry(LONGEST, 1796441910.123)
+    assert len(s) <= MAX_LEN and json.loads(s) == {"t": "start", "by": "air_control", "v": LONGEST, "at": 1796441910.123}
+    assert len(s) <= 200  # 196: room to spare (the example row with today's versions is 178)
+
+
+def test_a_start_row_leaves_out_what_couldnt_be_read_and_cuts_absurd_versions():
+    assert json.loads(start_entry({"ha": "2026.12.0", "winix": None, "card": ""}, 1.5))["v"] == {"ha": "2026.12.0"}
+    s = start_entry({k: "9" * 300 for k in LONGEST}, 1796441910.123)
+    e = json.loads(s)
+    assert len(s) <= MAX_LEN and set(e["v"]) == set(LONGEST) and e["at"] == 1796441910.123
+
+
+def test_a_cmd_row_carries_its_cid_and_ms_and_fits_with_the_longest_reason():
+    e = json.loads(cmd_entry({"on": True, "mode": "manual", "airflow": "turbo", "plasmawave": False},
+                             Reason("raise", 9999.94, DEFAULT.turbo), 1796441910.123, cid=CID))
+    assert e == {"t": "cmd", "req": "turbo", "on": 1, "pm": 9999.9, "op": "ge", "lim": 37.5, "ref": "WHO-IT3",
+                 "by": "air_control", "cid": CID, "at": 1796441910.123}
+    assert len(json.dumps(e, ensure_ascii=False, separators=(",", ":"))) <= MAX_LEN
+    rel = json.loads(cmd_entry({"mode": "auto", "plasmawave": False}, Reason("raise", 20, DEFAULT.medium), 1.0, cid=CID, code="budget"))
+    assert rel == {"t": "cmd", "req": "auto", "why": "budget", "by": "air_control", "cid": CID, "at": 1.0}  # not the rules' reason
+
+
+def test_an_over_long_entry_keeps_v_and_cid():
+    s = cmd_entry({"mode": "manual", "airflow": "medium", "plasmawave": False}, Reason("x" * 400), 1796441910.123, cid=CID)
+    assert len(s) <= MAX_LEN and json.loads(s) == {"t": "cmd", "req": "medium", "by": "air_control", "cid": CID, "at": 1796441910.123}
+

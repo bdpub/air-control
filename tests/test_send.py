@@ -39,9 +39,11 @@ class Fake:
         self.notes: list[dict] = []
         self.raise_call = self.raise_row = False
         self.on_cmd_row = None  # an async hook run when a cmd row is written
+        self.contexts: list[tuple[str, str]] = []  # (what, the call's context id): "call" or a row's t
 
         async def set_state(call):
             self.events.append(("call", dict(call.data)))
+            self.contexts.append(("call", call.context.id))
             if self.gate is not None:
                 await self.gate.wait()
             if self.raise_call:
@@ -53,6 +55,7 @@ class Fake:
             if self.raise_row and row["t"] == "cmd":
                 raise HomeAssistantError("input_text: value too long")
             self.events.append(("row", row))
+            self.contexts.append((row["t"], call.context.id))
             if self.on_cmd_row is not None and row["t"] == "cmd":
                 await self.on_cmd_row()
 
@@ -265,11 +268,14 @@ async def test_budget_hit_notifies_once_per_incident(hass, freezer):
     entry = await _setup(hass, freezer, options={"notify": "notify.mobile_app_phone"})
     for _ in range(40):  # 20 min: a purifier that never takes Medium (every call returns ok)
         await _poll(hass, freezer)
-    assert len(fake.calls()) == 5  # the first, then 4 resends
+    assert len(fake.calls()) == 6  # the first, 4 resends, then Auto once (owner, 2026-12-06)
+    assert fake.calls()[-1] == {"entity_id": LR["fan"], "mode": "auto", "plasmawave": False}
+    rel = fake.rows("cmd")[-1]
+    assert (rel["req"], rel["why"], rel["by"]) == ("auto", "budget", "air_control") and "pm" not in rel
     assert _room(entry).exec_days["2026-12-04"]["budget_hits"] == 1
     (note,) = fake.notes
     assert note["message"] == ("Air control can't keep the Living Room purifier at Medium: it keeps changing back. "
-                               "It stops trying for an hour.")
+                               "It's back on Winix Auto; Air control won't send Medium again for an hour.")
     assert note["title"] == "Air control" and note["data"] == {"push": {"interruption-level": "passive"}}
     assert _attrs(hass)["exec_reason"] == "budget"
     for _ in range(120):  # another hour: the budget opens, resends, hits again; still the same incident: no new note

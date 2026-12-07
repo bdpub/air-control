@@ -9,13 +9,17 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .coordinator import EXECUTOR_SENDS
-from .executor import to_dict as exec_to_dict
+from .executor import FRESH_MARGIN_S, VERDICT_WINDOW_S, to_dict as exec_to_dict
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
     coord = entry.runtime_data
     return {
         "settings": dict(entry.data),
+        # what the last start rows carried, and when (coordinator._version_check)
+        "versions": coord.versions,
+        "versions_stamped_at": str(coord.stamped_at) if coord.stamped_at else None,
+        "verdict": {"fresh_margin_s": FRESH_MARGIN_S, "window_s": VERDICT_WINDOW_S},
         "rooms": {
             fan: {
                 "plan": r.plan.name,
@@ -38,7 +42,10 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
                     "would_send": r.would_send,
                     "would_send_at": str(r.would_send_at) if r.would_send_at else None,
                     "state": exec_to_dict(r.exec),
-                    "days": r.exec_days,  # per day: would_send, holds, budget_hits, persons (the last 7 days)
+                    "days": r.exec_days,  # per day: would_send, holds, budget_hits, persons, not_applied, … (7 days)
+                    # the decisions (last 300, repeats skipped) {at, target, report {mode, airflow, state_source, reports_since_command},
+                    # action, reason, cid}, and each send's outcome {at, action: sent | send_failed | dropped, reason, cid}
+                    "decisions": list(r.ring),
                 },
             }
             for fan, r in coord.rooms.items()

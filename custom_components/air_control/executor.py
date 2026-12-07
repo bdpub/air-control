@@ -19,9 +19,23 @@ Design: home-assistant docs/air-control-executor-v4.md (v4.1 with the v4.2 amend
   after), seen on two reports -> a 30-minute hold (no sends unless `urgent`; while urgent no hold is started).
   Switched off: held 30 min, then the target with `on: true`. A PlasmaWave-only change starts no hold; during a hold,
   PlasmaWave on gets `{plasmawave: false}` alone. Winix's own Auto moving its airflow is not a person.
+- **Not applied** (0.10.0-beta.4; home-assistant docs/attribution-and-versions.md, "As revised", M4/M5): after our
+  send, a report showing **our mode at another speed** (we asked Manual · Medium, it says Manual · Low) without
+  evidence of a person (`state_source: optimistic` = a fan action through Home Assistant or Apple Home; our
+  `winix.set_state` writes no state) is **never a person's change**: no hold, ever. It is *not applied* once it is a
+  fresh report: received after our call returned and either counted by Winix (`reports_since_command` >= 1) or a
+  change since the send that arrived at least `FRESH_MARGIN_S` after the call returned (Winix reports only on change,
+  so any change after the send is a new report; `None` after a restart or a rollback is no evidence either way).
+  Until then it is simply not judged. Not applied -> resent (one report suffices; spacing and "a report >= 60 s after
+  the send" still apply) within the budget. This holds for `VERDICT_WINDOW_S` after the call returned; later, the
+  usual rule (two reports) decides. "Two reports" stays for a person's change and for baselines.
 - **Budget:** at most 4 resends of the same request an hour (ordinary ladder steps don't count, nor the first send
-  after a person's change); the next one is refused once as `budget_hit`, then nothing for that request until the
-  hour since the oldest of those resends is over.
+  after a person's change). When a speed's resend is refused, the stop blocks **only that request** until the hour
+  since the oldest of those resends is over (owner, 2026-12-06, review M1): while the rules still want it, the room
+  gets Winix's **Auto instead** (`{mode: auto, plasmawave: false}`, plus `on: true` when off; reason `budget`; the
+  first carries the refused request in `refused`), retried like any send when a call fails, at most `RELEASE_TRIES`
+  failed calls (M2). Anything else still goes out: an alert's Turbo, PlasmaWave off, another target. For Auto or
+  PlasmaWave off itself the refusal is a `budget_hit` and only that request waits.
 - **Baselines:** after a restart, an unavailable spell, or a change of the room's mode, the first report is a
   baseline (no change is judged against what came before) and two reports are needed before acting. A mode change
   also starts from a clean state (no pending, hold, request or budget).
@@ -31,7 +45,10 @@ Design: home-assistant docs/air-control-executor-v4.md (v4.1 with the v4.2 amend
   a legacy `cmd` row (`by` not air_control/watchdog; `req` compared lower-case) first reported within 3 min either
   side of the row, is the **legacy** writer's: no person, no hold, a baseline, and nothing recorded against it until
   the rules' target changes. The same would-send isn't recorded again (`would_repeat`) until the target changes, a
-  person's change intervenes, or a report satisfies it; so resends and the budget go unused in shadow.
+  person's change intervenes, or a report satisfies it; so resends and the budget go unused in shadow. A report in
+  Manual at another speed than every legacy speed row from 3 min before to `VERDICT_WINDOW_S` after it (no
+  `state_source: optimistic`) is that row **not applied** (issue #30: the legacy "High" landing at Low): no person,
+  no hold, a baseline like a legacy change, counted as `not_applied`.
 """
 
 from __future__ import annotations
@@ -60,6 +77,18 @@ class ExecConfig:
 
 EXEC = ExecConfig()
 
+# A change after our send counts as the purifier's answer only when it arrives at least this long after our call
+# returned: a poll right after the call can still serve a report the purifier made during the sequence (mode set,
+# airflow not yet). Provisional (2026-12-06): to be set from ten real traces (Winix fork 2.0.3-bd.6 command trace:
+# `creationTime - t0` of the first report after each command, and the poll that first served it; issue #30, review M5).
+FRESH_MARGIN_S = 10.0
+# How long after our call returned "our mode at another speed" is judged "not applied" rather than a person's change:
+# Winix's cloud has reported a command's effect up to ~6 min late (Dec 2-3: max 368 s); the card pairs a command with
+# its result within the same 6 min.
+VERDICT_WINDOW_S = 360.0
+OPTIMISTIC = "optimistic"  # the fork's state_source after a fan action through Home Assistant (a person, Apple Home)
+RELEASE_TRIES = 3  # failed calls of the Auto release before it, too, waits for the budget to free (review M2)
+
 
 @dataclass(frozen=True)
 class Report:
@@ -73,7 +102,8 @@ class Report:
 
 @dataclass(frozen=True)
 class FanObs:
-    """The purifier as observed at this step. `reported_at` is the fan entity's `last_reported`."""
+    """The purifier as observed at this step. `reported_at` is the fan entity's `last_reported`; `source` and `rsc` the
+    Winix fork's `state_source` (poll | optimistic) and `reports_since_command` (None | 0 | 1 | 2)."""
 
     available: bool
     reported_at: datetime | None = None
@@ -81,6 +111,8 @@ class FanObs:
     preset: str | None = None
     airflow: str | None = None
     plasmawave: bool | None = None
+    source: str | None = None
+    rsc: int | None = None
 
     def report(self) -> Report:
         return Report(self.on, self.preset, self.airflow, self.plasmawave)
@@ -113,6 +145,8 @@ class ExecState:
     resends: tuple[tuple[datetime, str], ...] = ()  # resends of the same request (for the budget)
     budget_key: str = ""  # the request the budget stopped, until budget_until
     budget_until: datetime | None = None
+    released: bool = False  # the stopped request is a speed: Winix's Auto stands in for it until budget_until
+    release_tries: int = 0  # failed calls of that Auto release (RELEASE_TRIES at most)
     person_at: datetime | None = None  # the last person's change (a send after it is not a resend)
     cand_at: datetime | None = None  # when the change in `cand` was first reported
     unmet: bool = False  # shadow: no report has satisfied the target since the last would-send (don't repeat it)
@@ -120,6 +154,10 @@ class ExecState:
     last_ok: str = ""  # the request whose last call returned ok ("" after a failed one): only its resends use the budget
     failed: bool = False  # the last call failed
     counting: bool = False  # the send in flight is a resend that uses the budget once it returns ok
+    in_flight: bool = False  # our call is running (active rooms: from mark_sent to send_done)
+    done_at: datetime | None = None  # when our last call returned ok: the verdict window starts here
+    not_applied: bool = False  # a fresh report showed our mode at another speed (cleared by a match or a new send)
+    cand_ev: bool = False  # the change in `cand` came with evidence of a person (state_source: optimistic)
 
 
 @dataclass(frozen=True)
@@ -152,7 +190,9 @@ def legacy_from_row(value: str | None) -> LegacyCmd | None:
 class Action:
     """What the executor does now. kind: none | send | hold_started | budget_hit. reason: a code (see step()).
     `person`: a person's change was confirmed at this step (also when `urgent` started no hold); `legacy`: a change
-    by the legacy automation was confirmed (shadow); `report`: this step took in a new report."""
+    by the legacy automation was confirmed (shadow); `report`: this step took in a new report; `not_applied`: this
+    report showed our mode at another speed after our send (in shadow: after a legacy writer's command); `refused`:
+    the request the budget stopped (with the Auto release, or a budget_hit)."""
 
     kind: str
     reason: str
@@ -161,6 +201,8 @@ class Action:
     person: bool = False
     legacy: bool = False
     report: bool = False
+    not_applied: bool = False
+    refused: dict[str, Any] | None = None
 
 
 def satisfied(target: Speed, r: Report) -> bool:
@@ -246,28 +288,89 @@ def changed(a: Report, b: Report) -> set[str]:
 
 def _forget_reports(st: ExecState) -> ExecState:
     """The next new report is a baseline (last_reported stays: the report already seen isn't counted again)."""
-    return replace(st, prev=None, recent=(), cand=None, cand_from=None)
+    return replace(st, prev=None, recent=(), cand=None, cand_from=None, cand_ev=False)
 
 
 def restarted(st: ExecState) -> ExecState:
-    """After Air control starts: the hold, the last request and the budget are kept; the next new report is a
-    baseline, and two reports are needed before acting."""
-    return _forget_reports(st)
+    """After Air control starts: the hold, the last request, the budget and the verdict window are kept; no call is in
+    flight any more; the next new report is a baseline, and two reports are needed before acting."""
+    return replace(_forget_reports(st), in_flight=False)
+
+
+SPEEDS = ("low", "medium", "high", "turbo")
+
+
+def mismatch(req: dict[str, Any] | None, r: Report) -> bool:
+    """Our mode at another speed: we asked Manual at an airflow; the report is on, in Manual, at a different airflow."""
+    return (
+        req is not None and req.get("mode") == MANUAL and "airflow" in req
+        and r.on and r.preset == MANUAL and r.airflow is not None and r.airflow != req["airflow"]
+    )
+
+
+def _in_window(st: ExecState, at: datetime) -> bool:
+    """From our send until VERDICT_WINDOW_S after the call returned."""
+    if st.in_flight:
+        return True
+    return st.done_at is not None and timedelta(0) <= at - st.done_at <= timedelta(seconds=VERDICT_WINDOW_S)
+
+
+def fresh(st: ExecState, r: Report, at: datetime, rsc: int | None) -> bool:
+    """The purifier's answer to our send (M5): received after our call returned, and counted by Winix
+    (reports_since_command >= 1), or a change since the send arriving FRESH_MARGIN_S or more after the call returned.
+    `rsc` None (after a restart or a fork rollback) or 0 (Winix's margin is 0: a report made before the HTTP reply
+    returned isn't counted) is no evidence either way: time and change decide."""
+    if st.in_flight or st.done_at is None or at < st.done_at:
+        return False
+    if rsc is not None and rsc >= 1:
+        return True
+    b = st.before
+    changed_since = b is None or (r.on, r.preset, r.airflow) != (b.on, b.preset, b.airflow)
+    return changed_since and (at - st.done_at).total_seconds() >= FRESH_MARGIN_S
+
+
+def _legacy_not_applied(r: Report, prev: Report | None, at: datetime, legacy: tuple[LegacyCmd, ...]) -> bool:
+    """Shadow: a change (from the previous report) to Manual at another speed than every legacy speed row from
+    LEGACY_WINDOW_S before to VERDICT_WINDOW_S after it (the legacy writer's command didn't take). Unchanged polls of a
+    purifier already elsewhere are no verdict (review: false positives)."""
+    if prev is None or (r.on, r.preset, r.airflow) == (prev.on, prev.preset, prev.airflow):
+        return False
+    if not (r.on and r.preset == MANUAL and r.airflow):
+        return False
+    rows = [c for c in legacy if c.req in SPEEDS and -LEGACY_WINDOW_S <= (at - c.at).total_seconds() <= VERDICT_WINDOW_S]
+    return bool(rows) and all(c.req != r.airflow for c in rows)
 
 
 def _on_report(
-    st: ExecState, r: Report, at: datetime, mode: str, legacy: tuple[LegacyCmd, ...]
+    st: ExecState, r: Report, at: datetime, mode: str, legacy: tuple[LegacyCmd, ...], fan: FanObs
 ) -> tuple[ExecState, str]:
-    """Take in one report: end pending, track a change that isn't ours.
-    Returns "" | "person" | "plasmawave" | "legacy" (shadow: the change matches a legacy cmd row)."""
+    """Take in one report: end pending, judge our send (not applied), track a change that isn't ours.
+    Returns "" | "person" | "plasmawave" | "legacy" (shadow: the change matches a legacy cmd row) | "not_applied" |
+    "legacy_not_applied" (shadow: a legacy speed row that didn't take)."""
     kind = ""
     ours = _ours(st, r)
     if st.pending and st.last_request is not None and matches(st.last_request, r):
         st = replace(st, pending=False)
-    cand, cand_from, cand_at = st.cand, st.cand_from, st.cand_at
+    evidence = fan.source == OPTIMISTIC  # a fan action through Home Assistant or Apple Home (ours writes no state)
+    ours_window = mode == ACTIVE and not evidence and _in_window(st, at) and mismatch(st.last_request, r)
+    legacy_na = mode == SHADOW and not evidence and _legacy_not_applied(r, st.prev, at, legacy)
+    cand, cand_from, cand_at, cand_ev = st.cand, st.cand_from, st.cand_at, st.cand_ev
     recent = (*st.recent, r)[-2:]
+    not_applied = False
     if st.prev is None:  # a baseline: nothing to compare with
         cand = cand_from = cand_at = None
+        cand_ev = False
+    elif legacy_na or (ours_window and not (cand is not None and cand_ev)):
+        # our mode at another speed after a send: not applied (once fresh) or not judged yet; never a person's change
+        cand = cand_from = cand_at = None
+        cand_ev = False
+        if legacy_na:
+            kind, recent = "legacy_not_applied", (r,)  # like a legacy change: no hold, no person; a baseline
+        elif fresh(st, r, at, fan.rsc):
+            # reported once per incident (the first fresh report), not on every poll that repeats it
+            kind, not_applied = ("" if st.not_applied else "not_applied"), True
+        else:
+            not_applied = st.not_applied  # still our mode at another speed: a verdict already reached stands
     elif cand is not None and cand_from is not None:  # second report after a change that wasn't ours
         diff = set() if ours else changed(cand_from, r)
         if diff and mode == SHADOW and _by_legacy(r, cand_at, legacy):
@@ -275,9 +378,11 @@ def _on_report(
         elif diff:
             kind = "plasmawave" if diff == {"plasmawave"} else "person"
         cand = cand_from = cand_at = None
+        cand_ev = False
     elif not ours and changed(st.prev, r):
-        cand, cand_from, cand_at = r, st.prev, at
-    return replace(st, last_reported=at, prev=r, recent=recent, cand=cand, cand_from=cand_from, cand_at=cand_at), kind
+        cand, cand_from, cand_at, cand_ev = r, st.prev, at, evidence
+    return replace(st, last_reported=at, prev=r, recent=recent, cand=cand, cand_from=cand_from, cand_at=cand_at,
+                   cand_ev=cand_ev, not_applied=not_applied), kind
 
 
 def step(
@@ -299,9 +404,10 @@ def step(
     checking (a change that isn't ours, waiting for the next report) · hold · satisfied · waiting (one unsatisfied
     report) · spacing · budget · would_repeat (shadow: the same would-send again, not recorded) · legacy (shadow: the
     legacy automation moved the purifier; nothing recorded against that until the target changes); a send:
-    two_reports · resend · urgent (through a hold) · hold_ended · plasmawave (alone, during a hold); hold_started:
-    person; budget_hit: budget (with the refused request as payload); sending (busy). `legacy`: the legacy
-    automation's cmd rows (shadow only)."""
+    two_reports · resend · not_applied (a resend after a fresh report showed our mode at another speed) · urgent
+    (through a hold) · hold_ended · plasmawave (alone, during a hold) · budget (Winix's Auto standing in for a speed the
+    budget stopped; the first carries that speed's request in `refused`); hold_started: person; budget_hit: budget (Auto or PlasmaWave off
+    refused, as payload and `refused`); sending (busy). `legacy`: the legacy automation's cmd rows (shadow only)."""
     new = fan.available and fan.reported_at is not None and fan.reported_at != st.last_reported and mode not in (OFF, FALLBACK)
     st, act = _step(st, target, urgent, fan, mode, now, cfg, legacy, (defer, busy))
     return st, replace(act, report=new)
@@ -329,14 +435,15 @@ def _step(
     if hold_ended:
         st = replace(st, hold_until=None)
     if st.budget_until is not None and now >= st.budget_until:
-        st = replace(st, budget_key="", budget_until=None)
+        st = replace(st, budget_key="", budget_until=None, released=False, release_tries=0)
     window = timedelta(seconds=cfg.budget_window_s)
     st = replace(st, resends=tuple(x for x in st.resends if now - x[0] < window))
 
-    person = was_legacy = False
+    person = was_legacy = not_applied = False
     if fan.reported_at is not None and fan.reported_at != st.last_reported:
-        st, kind = _on_report(st, fan.report(), fan.reported_at, mode, legacy)
-        was_legacy = kind == "legacy"
+        st, kind = _on_report(st, fan.report(), fan.reported_at, mode, legacy, fan)
+        was_legacy = kind in ("legacy", "legacy_not_applied")
+        not_applied = kind in ("not_applied", "legacy_not_applied")
         if was_legacy:
             st = replace(st, legacy_target=int(target))
         if kind == "person":
@@ -347,7 +454,7 @@ def _step(
                 st = replace(st, hold_until=until, pending=False)
                 return st, Action("hold_started", "person", until=until, person=True)
     st, act = _act(st, target, urgent, now, cfg, mode, person, hold_ended, how)
-    return st, replace(act, legacy=was_legacy)
+    return st, replace(act, legacy=was_legacy, not_applied=not_applied)
 
 
 def _act(
@@ -379,8 +486,16 @@ def _act(
         return st, Action("none", "hold", person=person)
     if satisfied(target, cur):
         return replace(st, unmet=False), Action("none", "satisfied", person=person)
+    req = request_for(target, cur)
+    if st.released and st.budget_key == _key(req):
+        # the speed the budget stopped (owner, review M1): Winix's Auto stands in for it until the budget frees;
+        # an alert's Turbo, PlasmaWave off or another target are other requests and still go out. A failed release is
+        # retried like any send, up to RELEASE_TRIES failed calls (review M2)
+        if satisfied(Speed.AUTO, cur) or st.release_tries >= RELEASE_TRIES:
+            return st, Action("none", "budget", person=person)
+        return _send(st, request_for(Speed.AUTO, cur), lambda r: not satisfied(Speed.AUTO, r), now, cfg, "budget", person, mode, how)
     why = "urgent" if st.hold_until is not None else "hold_ended" if hold_ended else "two_reports"
-    return _send(st, request_for(target, cur), lambda r: not satisfied(target, r), now, cfg, why, person, mode, how)
+    return _send(st, req, lambda r: not satisfied(target, r), now, cfg, why, person, mode, how)
 
 
 def _send(
@@ -395,7 +510,9 @@ def _send(
     how: tuple[bool, bool],
 ) -> tuple[ExecState, Action]:
     defer, busy = how
-    if len(st.recent) < 2 or not all(unsatisfied(r) for r in st.recent):
+    # not applied: one fresh report of our mode at another speed is enough (it is still the latest report)
+    na = st.not_applied and bool(st.recent) and unsatisfied(st.recent[-1])
+    if not na and (len(st.recent) < 2 or not all(unsatisfied(r) for r in st.recent)):
         return st, Action("none", "waiting", person=person)
     if busy:  # a send for this room is still in flight: wait for it, never stack a second one
         return st, Action("none", "sending", person=person)
@@ -418,13 +535,29 @@ def _send(
     if resend and st.last_ok == key:  # the last call of it returned ok and the purifier reports something else: budget
         same = [t for t, k in st.resends if k == key]
         if len(same) >= cfg.budget:
+            if st.released and why == "budget":  # Auto itself won't hold either: stop releasing until the budget frees
+                return replace(st, release_tries=RELEASE_TRIES), Action("none", "budget", person=person)
             until = min(same) + timedelta(seconds=cfg.budget_window_s)
-            act = Action("budget_hit", "budget", payload=req, until=until, person=person)
+            if "airflow" in req:
+                # a speed the purifier won't hold (owner, 2026-12-06): Winix's Auto instead (PlasmaWave off); only this
+                # request is stopped (review M1), and the release is retried if its call fails (M2)
+                release = request_for(Speed.AUTO, st.recent[-1])
+                act = Action("send", "budget", payload=release, until=until, person=person, refused=req)
+                st = replace(st, budget_key=key, budget_until=until, released=True, release_tries=0)
+                return _sent(st, release, act, now, mode, defer, False)
+            act = Action("budget_hit", "budget", payload=req, until=until, person=person, refused=req)
             return replace(st, budget_key=key, budget_until=until), act
-    act = Action("send", "resend" if resend else why, payload=req, person=person)
-    if defer:
+    reason = why if why == "budget" else ("not_applied" if na else "resend") if resend else why
+    act = Action("send", reason, payload=req, person=person)
+    return _sent(st, req, act, now, mode, defer, why == "urgent")
+
+
+def _sent(
+    st: ExecState, req: dict[str, Any], act: Action, now: datetime, mode: str, defer: bool, urgent: bool
+) -> tuple[ExecState, Action]:
+    if defer:  # the coordinator records it (mark_sent) right before its call
         return st, act
-    st = mark_sent(st, req, now, shadow=mode == SHADOW, urgent=why == "urgent")
+    st = mark_sent(st, req, now, shadow=mode == SHADOW, urgent=urgent)
     return (st if mode == SHADOW else send_done(st, req, True, now)), act
 
 
@@ -453,19 +586,24 @@ def mark_sent(st: ExecState, req: dict[str, Any], now: datetime, shadow: bool = 
         unmet=True,
         counting=_resend(st, key) and st.last_ok == key and not shadow,
         hold_until=None if urgent else st.hold_until,
+        in_flight=not shadow,
+        done_at=None,
+        not_applied=False,
     )
 
 
 def send_done(st: ExecState, req: dict[str, Any], ok: bool, now: datetime) -> ExecState:
     """The call's result (active rooms). Spacing runs from now (the call's end), and reports from during the call
     don't count toward the next send. Only a resend whose call returned ok uses the budget (a purifier that keeps
-    changing back, not a Winix cloud that fails); a call that succeeds after failures clears the budget."""
+    changing back, not a Winix cloud that fails); a call that succeeds after failures clears the budget (not the
+    release's stop; a failed release counts toward RELEASE_TRIES). An ok call opens the verdict window (`done_at`)."""
     key, was_failed, counted = _key(req), st.failed, st.counting
-    st = replace(st, sent_at=now, recent=(), counting=False)
+    st = replace(st, sent_at=now, recent=(), counting=False, in_flight=False, done_at=now if ok else None)
     if not ok:
-        return replace(st, last_ok="", failed=True)
+        tries = st.release_tries + 1 if st.released and key == AUTO else st.release_tries
+        return replace(st, last_ok="", failed=True, release_tries=tries)
     st = replace(st, last_ok=key, failed=False, resends=(*st.resends, (now, key)) if counted else st.resends)
-    if was_failed:
+    if was_failed and not st.released:
         st = replace(st, budget_key="", budget_until=None)
     return st
 
@@ -503,6 +641,8 @@ def to_dict(st: ExecState) -> dict[str, Any]:
         "resends": [[_t(t), k] for t, k in st.resends],
         "budget_key": st.budget_key,
         "budget_until": _t(st.budget_until),
+        "released": st.released,
+        "release_tries": st.release_tries,
         "person_at": _t(st.person_at),
         "cand_at": _t(st.cand_at),
         "unmet": st.unmet,
@@ -510,6 +650,10 @@ def to_dict(st: ExecState) -> dict[str, Any]:
         "last_ok": st.last_ok,
         "failed": st.failed,
         "counting": st.counting,
+        "in_flight": st.in_flight,
+        "done_at": _t(st.done_at),
+        "not_applied": st.not_applied,
+        "cand_ev": st.cand_ev,
     }
 
 
@@ -529,6 +673,8 @@ def from_dict(d: dict[str, Any]) -> ExecState:
         resends=tuple((datetime.fromisoformat(t), k) for t, k in d.get("resends", [])),
         budget_key=d.get("budget_key", ""),
         budget_until=_p(d.get("budget_until")),
+        released=bool(d.get("released", False)),
+        release_tries=int(d.get("release_tries", 0) or 0),
         person_at=_p(d.get("person_at")),
         cand_at=_p(d.get("cand_at")),
         unmet=bool(d.get("unmet", False)),
@@ -536,4 +682,8 @@ def from_dict(d: dict[str, Any]) -> ExecState:
         last_ok=d.get("last_ok", ""),
         failed=bool(d.get("failed", False)),
         counting=bool(d.get("counting", False)),
+        in_flight=bool(d.get("in_flight", False)),
+        done_at=_p(d.get("done_at")),
+        not_applied=bool(d.get("not_applied", False)),
+        cand_ev=bool(d.get("cand_ev", False)),
     )

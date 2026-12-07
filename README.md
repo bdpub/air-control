@@ -158,7 +158,9 @@ purifier on Winix Auto; set it back to `active` when Air control is healthy.
 **A send, in an active room:** decided in the room's step; carried out outside the room's lock (a slow call, up to
 ~3 min with the fork's device lock, never holds up the room's next step; one send per room at a time: the next step
 waits for it, "sending"): the mode checked; a `cmd` row appended (`{"t":"cmd","req":"medium",…,"by":"air_control",
-"at":…}`, the rules' reason as in the plan row; never held back by the plans' 10-min dedupe; if writing it fails,
+"cid":"01KC…","at":1796441910.123}`, the rules' reason as in the plan row; `cid` is the send's own Home Assistant
+context, which the row's write and `winix.set_state` share, so the Winix fork's command trace joins on it; `at` has
+milliseconds since 0.10.0-beta.4, on every row); never held back by the plans' 10-min dedupe; if writing it fails,
 that is logged and the send goes ahead); then, **under the room's lock**, the last check (still `active`, and no
 person's hold started meanwhile unless an alert is on: the watchdog's fallback, a switch to shadow or a new hold always
 wins → nothing sent, `exec_reason: mode_changed` / `held`), the send recorded (the executor's `last_request` only now)
@@ -167,7 +169,7 @@ send_failed` and `send_error` (the code, until a call succeeds); the next report
 No call timeout (cancelling doesn't stop the fork's sequence, and sends must never overlap): a send still in flight
 after 5 min stops the room's heartbeat, so the watchdog takes the room over. An alert's send through a person's hold
 ends the hold (when the alert ends, the room returns to the rules' target). The card shows a command with no
-matching change as "Not applied". No new row types.
+matching change as "Not applied". New in 0.10.0-beta.4: start rows (below) and `why: "budget"` on the Auto release.
 
 **Plan rows in active rooms** carry `mode: "active"` and, when the executor didn't send that plan at that step, why
 (`held`: person with `until`, budget with `until`, spacing, satisfied, unavailable, waiting; see `entries.py`), so the
@@ -176,9 +178,14 @@ card can say "Not sent: Medium · …".
 **Budget notification:** Configure → **Notifications**: a notify action (default none). The budget counts only resends
 whose call returned ok (the purifier took it and then reported something else); failed calls (a Winix cloud outage)
 don't use it, and a call that succeeds after failures clears it. When a purifier keeps changing back (4 resends of the
-same request in an hour), Air control stops sending that request for the hour and sends one passive note per incident
-(until the purifier holds its target again): "Air control can't keep the <room> purifier at <speed>: it keeps
-changing back. It stops trying for an hour." (or, if the last call failed, "Air control can't reach the <room>
+same request in an hour), that speed is stopped until the hour is over and **Winix's Auto stands in for it**
+(PlasmaWave off; its `cmd` rows say `why: "budget"`; a failed call is retried, at most 3 failed calls). Only that
+speed is stopped (owner, 2026-12-06): an alert's Turbo, PlasmaWave off and turning a switched-off purifier back on still
+go out. One passive note per incident (until the purifier holds its target again), written once the Auto call has
+returned: "Air control can't keep the <room> purifier at <speed>: it keeps changing back. It's back on Winix Auto; Air
+control won't send <speed> again for an hour." (or, when the Auto release's calls all failed, "…and couldn't put it
+back on Winix Auto (Winix <error>). It stops sending <speed> for an hour."). When Auto itself or PlasmaWave off is what doesn't hold, only that request stops ("It stops trying for an
+hour.") (or, if the last call failed, "Air control can't reach the <room>
 purifier (Winix <error>)…"). Without a target, only the plan sensor shows it (`exec_reason: budget`, diagnostics
 `budget_hits`).
 
@@ -189,17 +196,30 @@ purifier (Winix <error>)…"). Without a target, only the plan sensor shows it (
 | Send | the last two reports both unsatisfied (since the last send or baseline), no hold (or an alert), ≥ 60 s since the last send, budget left: the whole target (`{mode: auto, plasmawave: false}` / `{mode: manual, airflow, plasmawave: false}`, plus `on: true` when off) |
 | Ours | a report equal to the last whole-target request (at any age; not after `{plasmawave: false}` alone), or, until the first report that fully matches it, one whose every field is the request's or the value before (a half-updated report; airflow may differ only when both are Auto) |
 | A person | a change that isn't ours in on/off, preset or PlasmaWave, or in airflow while Manual, seen on two reports → a 30-min hold (none while the room's PM2.5 alert is High or Very high, which also overrides a hold). Off is held 30 min, then the target with `on: true`. PlasmaWave alone starts no hold; during a hold, PlasmaWave on gets `{plasmawave: false}` alone. Winix's own Auto moving its airflow is not a person |
-| Budget | at most 4 resends of the same request an hour (not ladder steps, not the first send after a person); the next is a `budget_hit`, once. A resend also needs a report ≥ 60 s after the send |
+| Not applied | after our send, a report of **our mode at another speed** (Manual · Low after Manual · Medium) without evidence of a person (`state_source: optimistic`: a fan action through Home Assistant or Apple Home) is never a person's change: once it is fresh (after our call returned, and `reports_since_command` ≥ 1, or a change since the send arriving ≥ `FRESH_MARGIN_S` after the call; `None` after a restart is no evidence either way) it is *not applied* and is resent (one report is enough) within the budget. For 6 min after the call (`VERDICT_WINDOW_S`); later the person rule decides. In shadow, a legacy speed row that lands elsewhere is counted the same way, with no hold |
+| Budget | at most 4 resends of the same request an hour (not ladder steps, not the first send after a person). For a speed, that speed is stopped for the hour and Winix's Auto stands in for it (other requests, alerts included, still go out); for Auto or PlasmaWave off, a `budget_hit` for that request. A resend also needs a report ≥ 60 s after the send |
 | Baseline | after a restart, an unavailable spell or a mode change, two new reports before acting; a mode change also clears pending, hold and budget |
 
 **Where to see it:** the plan sensor's attributes `would_send` (the last request decided, as for `winix.set_state`;
 in shadow it would have sent it), `would_send_at`, `hold_until`, `exec_reason` (the last step's code: `satisfied`,
 `waiting`, `checking`, `hold`, `spacing`, `budget`, `baseline`, `unavailable`, `off`, `fallback`, `would_repeat`,
-`legacy`, `sending`, `mode_changed`, `held`, `send_failed`; a send: `two_reports`, `resend`, `urgent`, `hold_ended`,
-`plasmawave`; `person` when a hold starts), and in active rooms `sent_at` (the last call that returned ok) and
+`legacy`, `sending`, `mode_changed`, `held`, `send_failed`; a send: `two_reports`, `resend`, `not_applied`, `urgent`,
+`hold_ended`, `plasmawave`, `budget` (the Auto release); `person` when a hold starts), and in active rooms `sent_at` (the last call that returned ok) and
 `send_error`. Diagnostics add per-day counters for the last 7 days (`would_send`, `holds`, `budget_hits`, `persons`,
-`legacy`, `reports`, `sent`, `send_failed`) and the executor's state. The state (hold, last request, budget) is kept
-across restarts.
+`legacy`, `reports`, `sent`, `send_failed`, `not_applied`), the executor's state, and its **decisions** per room (the last 300,
+repeats skipped: at least 2 hours even with a new report every poll; `not_applied` counts incidents, not polls)
+(`{at, target, report: {mode, airflow, state_source, reports_since_command}, action, reason, cid}`, plus
+each send's outcome `{at, action: sent | send_failed | dropped, reason, cid}`). The state (hold, last request, budget,
+the last 50 decisions) is kept across restarts.
+
+**Start rows (0.10.0-beta.4):** after Air control starts, one row in every room's log says which versions are running:
+`{"t":"start","by":"air_control","v":{"ha":"2026.12.0","air_control":"0.10.0-beta.4","winix":"2.0.3-bd.6-beta.2",
+"card":"0.25.0-beta.3","swipe":"1.16.3-bd.4"},"at":…}` (178 characters). Home Assistant's version is its own; Air
+control's and the Winix fork's come from their manifests as loaded (the running ones); the card's and
+swipe-navigation's from the `?v=…-v<version>` tag of their dashboard resources (an internal Home Assistant API: any
+failure leaves them out and never affects anything else). Re-stamped daily (the recorder keeps 10 days) and when a
+version changes (checked hourly: a card update needs no restart). Rows after a start row were written while those
+versions ran.
 
 **Shadow and the legacy automation:** in shadow the legacy automation still moves the purifiers. Its writes are
 recognised from its `cmd` rows in the room's activity log (`by` anything but `air_control`/`watchdog`, e.g.

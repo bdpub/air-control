@@ -13,6 +13,10 @@ data (rooms, people, phones, addresses) in code, tests or docs; house details li
   0.10.0-beta.3). `shadow` records what it would send; `active` sends, outside the room's lock, one send per room at
   a time, `cmd` row first, mode re-checked right before the call. Tests assert shadow/off/fallback never call
   `winix.set_state`.
+- 0.10.0-beta.4 (home-assistant docs/attribution-and-versions.md, "As revised", step 2): our mode at another speed
+  after our send is "not applied" (resent; on a budget stop Winix's Auto stands in for that speed only), never a person's hold; one `Context()` per
+  send (`cid` on the cmd row = the winix.set_state call's context); start rows with every version; the decision ring
+  in diagnostics. `FRESH_MARGIN_S` is provisional until ten real Winix traces are measured.
 - The plan sensor's `heartbeat` (0.10.0-beta.2) is what the watchdog automation (home-assistant
   `tools/air-watchdog.ts`) watches: keep it stamped only at the end of a completed room step.
 - Don't change what gets logged, or how, without talking it through with the owner first.

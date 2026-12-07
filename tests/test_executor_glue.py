@@ -96,7 +96,7 @@ async def test_shadow_room_would_send_after_two_reports_and_a_person_starts_a_ho
     diag = await async_get_config_entry_diagnostics(hass, entry)
     ex = diag["rooms"][LR["fan"]]["executor"]
     assert ex["mode"] == "shadow" and ex["sends"] is True
-    assert ex["days"] == {"2026-12-04": {"would_send": 1, "holds": 1, "budget_hits": 0, "persons": 1, "legacy": 0, "reports": 8, "sent": 0, "send_failed": 0}}
+    assert ex["days"] == {"2026-12-04": {"would_send": 1, "holds": 1, "budget_hits": 0, "persons": 1, "legacy": 0, "reports": 8, "sent": 0, "send_failed": 0, "not_applied": 0}}
     assert sends == []  # never sent
 
     # the hold survives a reload (after the store's delayed save: 10 s without another step)
