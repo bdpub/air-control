@@ -23,10 +23,13 @@ Design: home-assistant docs/air-control-executor-v4.md (v4.1 with the v4.2 amend
   send, a report showing **our mode at another speed** (we asked Manual · Medium, it says Manual · Low) without
   evidence of a person (`state_source: optimistic` = a fan action through Home Assistant or Apple Home; our
   `winix.set_state` writes no state) is **never a person's change**: no hold, ever. It is *not applied* once it is a
-  fresh report: received after our call returned and either counted by Winix (`reports_since_command` >= 1) or a
-  change since the send that arrived at least `FRESH_MARGIN_S` after the call returned (Winix reports only on change,
-  so any change after the send is a new report; `None` after a restart or a rollback is no evidence either way).
-  Until then it is simply not judged. Not applied -> resent (one report suffices; spacing and "a report >= 60 s after
+  fresh report and the Winix fork has had its own chance: a fresh report is one received after our call returned and
+  counted by Winix (`reports_since_command` >= 1; the fork counts from the last request's start since
+  2.0.3-bd.6-beta.3); with `None` (after a restart or a fork rollback: no count) a change since the send is one (Winix
+  reports only on change; set_state writes no state). Overnight first reports reached Home Assistant 1.5–32 s after
+  the send, so there is no fixed margin (0.10.0-beta.5). The fork verifies the speed and resends it once itself, so
+  nothing is judged, and the same speed isn't resent, until `FORK_VERIFY_S` after our call returned. Until then a
+  mismatch is simply not judged. Not applied -> resent (one report suffices; spacing and "a report >= 60 s after
   the send" still apply) within the budget. This holds for `VERDICT_WINDOW_S` after the call returned; later, the
   usual rule (two reports) decides. "Two reports" stays for a person's change and for baselines.
 - **Budget:** at most 4 resends of the same request an hour (ordinary ladder steps don't count, nor the first send
@@ -77,15 +80,22 @@ class ExecConfig:
 
 EXEC = ExecConfig()
 
-# A change after our send counts as the purifier's answer only when it arrives at least this long after our call
-# returned: a poll right after the call can still serve a report the purifier made during the sequence (mode set,
-# airflow not yet). Provisional (2026-12-06): to be set from ten real traces (Winix fork 2.0.3-bd.6 command trace:
-# `creationTime - t0` of the first report after each command, and the poll that first served it; issue #30, review M5).
-FRESH_MARGIN_S = 10.0
+# The Winix fork (2.0.3-bd.6-beta.3) verifies a speed itself: the first fresh report reaching Home Assistant within
+# VERIFY_WINDOW_S = 60 s of the last request's start is checked, and a mismatch is resent once. Its resend goes out
+# within 60 s of our call returning; with a 500/503 retry its request has finished at worst ~81 s after our call
+# returned (the fork's figures, 2026-12-07; the ~2 s wait after leaving Auto/Sleep is inside the call). Until this long
+# after our call returned, a mismatch is not judged and the same speed isn't resent, so the fork and Air control never
+# both resend. After it, only a report made after the fork's resend counts: the fork shows reports_since_command 0 from
+# the moment it decides to resend until such a report arrives (see `fresh` and the `no_report` wait).
+FORK_VERIFY_S = 90.0
 # How long after our call returned "our mode at another speed" is judged "not applied" rather than a person's change:
 # Winix's cloud has reported a command's effect up to ~6 min late (Dec 2-3: max 368 s); the card pairs a command with
 # its result within the same 6 min.
 VERDICT_WINDOW_S = 360.0
+# A purifier that stays silent (the fork's count stays 0, nothing reported after its last request): a speed is resent
+# after VERDICT_WINDOW_S, but an alert's (urgent) speed after this (review of beta.5: 6 min is too long for Turbo; it
+# was 1-2 min in beta.4). Still after FORK_VERIFY_S, so the fork's own resend always comes first.
+URGENT_SILENT_S = 120.0
 OPTIMISTIC = "optimistic"  # the fork's state_source after a fan action through Home Assistant (a person, Apple Home)
 RELEASE_TRIES = 3  # failed calls of the Auto release before it, too, waits for the budget to free (review M2)
 
@@ -158,6 +168,7 @@ class ExecState:
     done_at: datetime | None = None  # when our last call returned ok: the verdict window starts here
     not_applied: bool = False  # a fresh report showed our mode at another speed (cleared by a match or a new send)
     cand_ev: bool = False  # the change in `cand` came with evidence of a person (state_source: optimistic)
+    rsc: int | None = None  # the last report's reports_since_command (None: no count, e.g. after a restart)
 
 
 @dataclass(frozen=True)
@@ -316,17 +327,29 @@ def _in_window(st: ExecState, at: datetime) -> bool:
 
 
 def fresh(st: ExecState, r: Report, at: datetime, rsc: int | None) -> bool:
-    """The purifier's answer to our send (M5): received after our call returned, and counted by Winix
-    (reports_since_command >= 1), or a change since the send arriving FRESH_MARGIN_S or more after the call returned.
-    `rsc` None (after a restart or a fork rollback) or 0 (Winix's margin is 0: a report made before the HTTP reply
-    returned isn't counted) is no evidence either way: time and change decide."""
+    """The purifier's answer to our send (M5, beta.5): received after our call returned and counted by Winix
+    (reports_since_command >= 1: a report made after the last request's start, fork 2.0.3-bd.6-beta.3+). 0 = no report
+    since the command yet (the old state, served again). With None (after a restart or a fork rollback: no count),
+    time and change: a change since the send, seen after the call returned (Winix reports only on change)."""
     if st.in_flight or st.done_at is None or at < st.done_at:
         return False
-    if rsc is not None and rsc >= 1:
-        return True
+    if rsc is not None:
+        return rsc >= 1
     b = st.before
-    changed_since = b is None or (r.on, r.preset, r.airflow) != (b.on, b.preset, b.airflow)
-    return changed_since and (at - st.done_at).total_seconds() >= FRESH_MARGIN_S
+    return b is None or (r.on, r.preset, r.airflow) != (b.on, b.preset, b.airflow)
+
+
+def _no_report_yet(st: ExecState, at: datetime, urgent: bool = False) -> bool:
+    wait = URGENT_SILENT_S if urgent else VERDICT_WINDOW_S
+    return st.done_at is not None and (at - st.done_at).total_seconds() < wait
+
+
+def _fork_verifying(st: ExecState, at: datetime) -> bool:
+    """The Winix fork may still verify and resend our speed itself (FORK_VERIFY_S after our call returned)."""
+    return (
+        st.last_request is not None and "airflow" in st.last_request and st.done_at is not None
+        and (at - st.done_at).total_seconds() < FORK_VERIFY_S
+    )
 
 
 def _legacy_not_applied(r: Report, prev: Report | None, at: datetime, legacy: tuple[LegacyCmd, ...]) -> bool:
@@ -366,7 +389,7 @@ def _on_report(
         cand_ev = False
         if legacy_na:
             kind, recent = "legacy_not_applied", (r,)  # like a legacy change: no hold, no person; a baseline
-        elif fresh(st, r, at, fan.rsc):
+        elif fresh(st, r, at, fan.rsc) and not _fork_verifying(st, at):
             # reported once per incident (the first fresh report), not on every poll that repeats it
             kind, not_applied = ("" if st.not_applied else "not_applied"), True
         else:
@@ -382,7 +405,7 @@ def _on_report(
     elif not ours and changed(st.prev, r):
         cand, cand_from, cand_at, cand_ev = r, st.prev, at, evidence
     return replace(st, last_reported=at, prev=r, recent=recent, cand=cand, cand_from=cand_from, cand_at=cand_at,
-                   cand_ev=cand_ev, not_applied=not_applied), kind
+                   cand_ev=cand_ev, not_applied=not_applied, rsc=fan.rsc), kind
 
 
 def step(
@@ -402,7 +425,9 @@ def step(
     this room: reports are still taken in, but nothing new is sent ("sending") until it is done.
     Reasons: Reasons: off | fallback (the mode) · unavailable · baseline (waiting for reports) ·
     checking (a change that isn't ours, waiting for the next report) · hold · satisfied · waiting (one unsatisfied
-    report) · spacing · budget · would_repeat (shadow: the same would-send again, not recorded) · legacy (shadow: the
+    report) · spacing · fork_verify (a speed's resend waits for the Winix fork's own verify, FORK_VERIFY_S) · no_report
+    (a counting fork reports 0: a speed's resend waits for a report made after its last request) · budget ·
+    would_repeat (shadow: the same would-send again, not recorded) · legacy (shadow: the
     legacy automation moved the purifier; nothing recorded against that until the target changes); a send:
     two_reports · resend · not_applied (a resend after a fresh report showed our mode at another speed) · urgent
     (through a hold) · hold_ended · plasmawave (alone, during a hold) · budget (Winix's Auto standing in for a speed the
@@ -495,7 +520,7 @@ def _act(
             return st, Action("none", "budget", person=person)
         return _send(st, request_for(Speed.AUTO, cur), lambda r: not satisfied(Speed.AUTO, r), now, cfg, "budget", person, mode, how)
     why = "urgent" if st.hold_until is not None else "hold_ended" if hold_ended else "two_reports"
-    return _send(st, req, lambda r: not satisfied(target, r), now, cfg, why, person, mode, how)
+    return _send(st, req, lambda r: not satisfied(target, r), now, cfg, why, person, mode, how, urgent)
 
 
 def _send(
@@ -508,6 +533,7 @@ def _send(
     person: bool,
     mode: str,
     how: tuple[bool, bool],
+    urgent: bool = False,
 ) -> tuple[ExecState, Action]:
     defer, busy = how
     # not applied: one fresh report of our mode at another speed is enough (it is still the latest report)
@@ -526,6 +552,13 @@ def _send(
         if st.unmet:
             return st, Action("none", "would_repeat", person=person)
         resend = False  # met since: a new would-send, not a resend (shadow leaves the budget unused)
+    if resend and "airflow" in req and _fork_verifying(st, now):  # the fork's own verify-and-resend comes first
+        return st, Action("none", "fork_verify", person=person)
+    if resend and "airflow" in req and not na and st.rsc == 0 and _no_report_yet(st, now, urgent):
+        # the counting fork says nothing has been reported since its last request (a resend of its own may be in
+        # flight): no resend on "two reports" alone until a report made after it, or VERDICT_WINDOW_S (an alert's:
+        # URGENT_SILENT_S) as a fallback
+        return st, Action("none", "no_report", person=person)
     if resend:
         # the purifier must have had a report >= 60 s after the send to show it (not a step 2 s before that poll)
         if st.last_reported is None or st.sent_at is None or (st.last_reported - st.sent_at).total_seconds() < cfg.spacing_s:
@@ -654,6 +687,7 @@ def to_dict(st: ExecState) -> dict[str, Any]:
         "done_at": _t(st.done_at),
         "not_applied": st.not_applied,
         "cand_ev": st.cand_ev,
+        "rsc": st.rsc,
     }
 
 
@@ -686,4 +720,5 @@ def from_dict(d: dict[str, Any]) -> ExecState:
         done_at=_p(d.get("done_at")),
         not_applied=bool(d.get("not_applied", False)),
         cand_ev=bool(d.get("cand_ev", False)),
+        rsc=d.get("rsc") if isinstance(d.get("rsc"), int) else None,
     )

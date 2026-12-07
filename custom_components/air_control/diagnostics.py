@@ -9,7 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .coordinator import EXECUTOR_SENDS
-from .executor import FRESH_MARGIN_S, VERDICT_WINDOW_S, to_dict as exec_to_dict
+from .executor import FORK_VERIFY_S, VERDICT_WINDOW_S, to_dict as exec_to_dict
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
@@ -19,7 +19,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
         # what the last start rows carried, and when (coordinator._version_check)
         "versions": coord.versions,
         "versions_stamped_at": str(coord.stamped_at) if coord.stamped_at else None,
-        "verdict": {"fresh_margin_s": FRESH_MARGIN_S, "window_s": VERDICT_WINDOW_S},
+        "verdict": {"fork_verify_s": FORK_VERIFY_S, "window_s": VERDICT_WINDOW_S},
         "rooms": {
             fan: {
                 "plan": r.plan.name,

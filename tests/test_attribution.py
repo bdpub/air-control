@@ -73,9 +73,11 @@ async def test_issue_30_in_an_active_room_resent_then_auto_never_a_hold(hass, fr
     assert fake.calls() == [{"entity_id": LR["fan"], **MED}]
     await _report(hass, freezer, MAN, "low")  # the firmware lands at Manual · Low: our mode, another speed
     room = _room(entry)
-    assert room.exec.not_applied and room.exec.cand is None and _attrs(hass)["exec_reason"] == "spacing"
+    assert not room.exec.not_applied and room.exec.cand is None  # the Winix fork verifies and resends first (beta.5)
     await _report(hass, freezer, MAN, "low")
-    assert len(fake.calls()) == 2 and fake.calls()[1] == {"entity_id": LR["fan"], **MED} and room.exec_reason == "not_applied"
+    assert len(fake.calls()) == 1 and _attrs(hass)["exec_reason"] == "fork_verify"
+    await _report(hass, freezer, MAN, "low")  # FORK_VERIFY_S after the call: not applied, resent
+    assert len(fake.calls()) == 2 and fake.calls()[1] == {"entity_id": LR["fan"], **MED} and room.exec_days["2026-12-04"]["not_applied"] == 1
     for _ in range(30):
         await _report(hass, freezer, AUTO if room.exec.released else MAN, "sleep" if room.exec.released else "low")
     calls = fake.calls()
@@ -108,7 +110,8 @@ async def test_the_decision_ring_keeps_hours_skipping_repeats_with_the_report_an
     assert send["cid"] == cid and sent["cid"] == cid and send["reason"] == "two_reports" and send["target"] == "medium"
     assert send["report"] == {"mode": "auto", "airflow": "sleep", "state_source": None, "reports_since_command": None}
     assert isinstance(send["at"], float)
-    await _report(hass, freezer, MAN, "low")
+    for _ in range(3):  # the verdict comes once the fork's own verify has had its chance
+        await _report(hass, freezer, MAN, "low")
     ring = (await async_get_config_entry_diagnostics(hass, entry))["rooms"][LR["fan"]]["executor"]["decisions"]
     (na,) = [e for e in ring if e.get("verdict") == "not_applied"]
     assert na["report"]["reports_since_command"] == 1 and na["report"]["airflow"] == "low"
@@ -123,7 +126,7 @@ async def test_the_decision_ring_keeps_hours_skipping_repeats_with_the_report_an
         room.ring.append({"at": i})
     assert len(room.ring) == coordinator.RING == 300
     assert len(entry.runtime_data._data()["rooms"][LR["fan"]]["exec"]["ring"]) == coordinator.RING_KEEP  # persisted: 50
-    assert diag["verdict"] == {"fresh_margin_s": 10.0, "window_s": 360.0}
+    assert diag["verdict"] == {"fork_verify_s": 90.0, "window_s": 360.0}
 
 
 # ---------- M6: start rows ----------

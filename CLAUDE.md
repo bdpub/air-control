@@ -16,7 +16,10 @@ data (rooms, people, phones, addresses) in code, tests or docs; house details li
 - 0.10.0-beta.4 (home-assistant docs/attribution-and-versions.md, "As revised", step 2): our mode at another speed
   after our send is "not applied" (resent; on a budget stop Winix's Auto stands in for that speed only), never a person's hold; one `Context()` per
   send (`cid` on the cmd row = the winix.set_state call's context); start rows with every version; the decision ring
-  in diagnostics. `FRESH_MARGIN_S` is provisional until ten real Winix traces are measured.
+  in diagnostics. 0.10.0-beta.5: fresh = `reports_since_command` ≥ 1 (fork 2.0.3-bd.6-beta.3 counts from the request's
+  start; change-after-the-call only for `None`); nothing judged or resent for a speed until `FORK_VERIFY_S` (90 s, above the
+  fork's worst case of ~81 s), then a count of 0 (a fork resend in flight) holds speed resends (`no_report`) until a
+  report made after it, or 6 min (2 min for an alert's speed, `URGENT_SILENT_S`).
 - The plan sensor's `heartbeat` (0.10.0-beta.2) is what the watchdog automation (home-assistant
   `tools/air-watchdog.ts`) watches: keep it stamped only at the end of a completed room step.
 - Don't change what gets logged, or how, without talking it through with the owner first.

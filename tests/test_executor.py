@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from custom_components.air_control.executor import (
-    ACTIVE, FALLBACK, FRESH_MARGIN_S, OFF, RELEASE_TRIES, SHADOW, VERDICT_WINDOW_S, Action, ExecState, FanObs, LegacyCmd, Report,
+    ACTIVE, FALLBACK, FORK_VERIFY_S, OFF, RELEASE_TRIES, SHADOW, URGENT_SILENT_S, VERDICT_WINDOW_S, Action, ExecState, FanObs, LegacyCmd, Report,
     fresh, from_dict, legacy_from_row, mark_sent, mismatch, parse_preset, request_for, restarted, satisfied, send_done,
     step, to_dict,
 )
@@ -143,8 +143,8 @@ def test_a_new_target_sends_at_once_when_two_reports_already_disagree():
 def test_a_half_updated_report_is_not_applied_never_a_person_and_pending_ends_at_the_first_full_match():
     d = settled(AUTO_LOW, M)
     assert d.tick(0).kind == "send" and d.st.pending
-    a = d.report(30, r("manual", "low"))  # mode new, airflow old, 30 s after the call returned: not applied (M4)
-    assert (a.kind, a.reason, a.not_applied) == ("none", "spacing", True) and d.st.cand is None and d.st.pending
+    a = d.report(30, r("manual", "low"))  # mode new, airflow old, 30 s after the call: never a person; not judged yet
+    assert (a.kind, a.reason, a.not_applied) == ("none", "waiting", False) and d.st.cand is None and d.st.pending
     a = d.report(60, MAN_MED)  # the next poll shows it after all: no resend
     assert a.reason == "satisfied" and not d.st.pending and not d.st.not_applied
     assert d.kinds() == ["send"]  # no resend, no hold
@@ -164,8 +164,9 @@ def test_unchanged_reports_after_a_send_resend_once_spacing_allows():
     d.tick(0)
     assert d.report(20).reason == "waiting"
     assert d.report(50).reason == "spacing"  # two unsatisfied reports, but only 50 s since the send
-    assert d.tick(60).reason == "spacing"  # 60 s since the send, but no report yet that could show it
-    a = d.report(80)
+    assert d.tick(60).reason == "fork_verify"  # 60 s since the send; a speed: the fork verifies it first (beta.5)
+    assert d.report(80).reason == "fork_verify"
+    a = d.report(90)
     assert (a.kind, a.reason, a.payload) == ("send", "resend", REQ_MED)
 
 
@@ -176,7 +177,7 @@ def test_no_resend_from_a_sensor_step_just_before_the_poll_that_shows_it():  # r
     d.tick(58)  # sent at 58 s
     assert d.report(60).reason == "waiting"  # the old state, polled 2 s after the send
     assert d.report(90, r("manual", "low")).reason == "spacing"  # half-updated, 32 s after the send
-    assert d.tick(118).reason == "spacing"  # a sensor step: 60 s since the send, but the last report was at 32 s
+    assert d.tick(118).reason == "fork_verify"  # a sensor step 60 s after the send: the fork's verify comes first
     assert d.report(120, MAN_MED).reason == "satisfied"
     assert len(d.sends()) == 1
 
@@ -342,17 +343,17 @@ def test_sends_are_at_least_60_s_apart():
 def test_budget_counts_only_resends_of_the_same_target():
     d = settled(AUTO_LOW, T)  # a purifier that never takes the command
     s = 0
-    while s < 400:
+    while s < 500:
         d.report(s)
         s += 30
     sends = d.sends()
-    assert [x for x, _ in sends] == [0, 60, 120, 180, 240, 300]  # the first, 4 resends, then Auto once
+    assert [x for x, _ in sends] == [0, 90, 180, 270, 360, 450]  # the first, 4 resends, then Auto once
     assert [a.reason for _, a in d.log if a.kind == "send"] == ["two_reports"] + ["resend"] * 4 + ["budget"]
     (rel,) = [(x, a) for x, a in d.log if a.reason == "budget" and a.kind == "send"]
-    assert rel[0] == 300 and rel[1].payload == REQ_AUTO and rel[1].refused == REQ_TURBO
-    assert rel[1].until == T0 + timedelta(seconds=60 + 3600) and "budget_hit" not in d.kinds()
-    assert d.report(600).reason == "budget" and d.report(3600).reason == "budget"  # left alone (Winix's Auto)
-    a = d.report(3660)  # the hour since the first resend is over: the target again (after Auto: not a resend)
+    assert rel[0] == 450 and rel[1].payload == REQ_AUTO and rel[1].refused == REQ_TURBO
+    assert rel[1].until == T0 + timedelta(seconds=90 + 3600) and "budget_hit" not in d.kinds()
+    assert d.report(600).reason == "budget" and d.report(3660).reason == "budget"  # Winix's Auto stands in
+    a = d.report(3690)  # the hour since the first resend is over: the target again (after Auto: not a resend)
     assert a.kind == "send" and a.reason == "two_reports" and a.payload == REQ_TURBO
 
 
@@ -613,11 +614,11 @@ def test_mismatch_is_our_mode_at_another_speed(req, rep, out):
 
 
 @pytest.mark.parametrize("before, rep, after_s, rsc, out", [
-    (AUTO_SLEEP, MAN_LOW, 30, None, True),  # a change after the margin: fresh without Winix's count (None: restart, rollback)
-    (AUTO_SLEEP, MAN_LOW, 30, 0, True),  # Winix's margin 0 missed it (reported before the reply returned): still fresh
-    (AUTO_SLEEP, MAN_LOW, FRESH_MARGIN_S - 1, None, False),  # inside the margin: may be a report from mid-sequence
-    (AUTO_SLEEP, MAN_LOW, FRESH_MARGIN_S, None, True),
-    (AUTO_SLEEP, MAN_LOW, 2, 1, True),  # counted by Winix: fresh at once
+    (AUTO_SLEEP, MAN_LOW, 30, None, True),  # no count (restart, rollback): a change since the send is fresh
+    (AUTO_SLEEP, MAN_LOW, 1.5, None, True),  # ... at any time after the call returned (no fixed margin, beta.5)
+    (AUTO_SLEEP, MAN_LOW, 1.5, 1, True),  # counted by Winix: fresh at once (first reports reached HA 1.5-32 s after)
+    (AUTO_SLEEP, MAN_LOW, 30, 0, False),  # counted 0 (fork beta.3 counts from the request's start): no report yet
+    (AUTO_SLEEP, MAN_LOW, 2, 1, True),
     (MAN_LOW, MAN_LOW, 30, None, False),  # no change since the send and not counted: not judged
     (MAN_LOW, MAN_LOW, 30, 0, False),
     (MAN_LOW, MAN_LOW, 30, 2, True),
@@ -636,26 +637,29 @@ def test_issue_30_a_speed_landing_elsewhere_is_resent_then_auto_never_a_hold(tar
     d = settled(AUTO_SLEEP, target)
     d.rsc = 1  # Winix counts a fresh report after each command
     assert d.tick(0).kind == "send"
-    a = d.report(30, landed)  # the first poll after the call: our mode, another speed
-    assert a.not_applied and not a.person and d.st.cand is None and a.reason == "spacing"
-    a = d.report(60)  # one fresh report is enough: resent
-    assert (a.kind, a.reason) == ("send", "not_applied") and d.st.hold_until is None
-    for s in range(90, 3600, 30):
+    a = d.report(30, landed)  # the first poll after the call: our mode, another speed; the fork verifies first
+    assert not a.not_applied and not a.person and d.st.cand is None and a.reason == "waiting"
+    assert d.report(60).reason == "fork_verify"  # two reports, but the fork's own resend comes first
+    a = d.report(90)  # FORK_VERIFY_S after the call: not applied, resent
+    assert a.not_applied and (a.kind, a.reason) == ("send", "not_applied") and d.st.hold_until is None
+    for s in range(120, 3800, 30):
         d.report(s, AUTO_SLEEP if d.st.released else landed)
     assert "hold_started" not in d.kinds() and not any(a.person for _, a in d.log)
-    sends = [(s, a) for s, a in d.log if a.kind == "send"]
+    sends = [(s, a) for s, a in d.log if a.kind == "send" and s < 3690]
     assert [a.reason for _, a in sends] == ["two_reports"] + ["not_applied"] * 4 + ["budget"]
     s_rel, rel = sends[-1]
-    assert s_rel == 300 and rel.payload == REQ_AUTO and rel.refused == request_for(target, AUTO_SLEEP)
-    assert d.st.budget_until == T0 + timedelta(seconds=60 + 3600) and d.report(3630).reason == "budget"
-    assert d.report(3660).kind == "send"  # the budget frees: the target again
+    assert [s for s, _ in sends] == [0, 90, 180, 270, 360, 450]  # one cycle per FORK_VERIFY_S
+    assert s_rel == 450 and rel.payload == REQ_AUTO and rel.refused == request_for(target, AUTO_SLEEP)
+    assert d.st.budget_until is None  # freed at 90 + 3600 s, and the target was sent again
+    assert [s for s, a in d.log if a.kind == "send"][6] == 3690
 
 
 def test_without_a_change_or_winix_counting_the_two_report_resend_still_applies():  # review answer 2
     d = settled(MAN_LOW, M)  # already Manual · Low; Medium sent; nothing changes and nothing is counted
     d.tick(0)
     assert not d.report(30).not_applied
-    a = d.report(60)
+    assert d.report(60).reason == "fork_verify"
+    a = d.report(90)
     assert (a.kind, a.reason) == ("send", "resend")
 
 
@@ -663,17 +667,26 @@ def test_without_a_change_or_winix_counting_the_two_report_resend_still_applies(
 def test_reports_since_command_confirms_an_unchanged_report(rsc, judged):
     d = settled(MAN_LOW, M)
     d.tick(0)
-    a = d.report(5, rsc=rsc)  # 5 s after the call returned, unchanged
+    a = d.report(int(FORK_VERIFY_S) + 5, rsc=rsc)  # after the fork's verify, unchanged
     assert a.not_applied is judged and d.st.cand is None and d.st.hold_until is None
 
 
-def test_a_change_inside_the_margin_is_not_judged_yet_nor_a_person_then_is():
+def test_while_the_fork_verifies_a_mismatch_is_not_judged_nor_resent_then_is():  # beta.5
     d = settled(AUTO_SLEEP, H)
+    d.rsc = 1
     d.tick(0)
-    a = d.report(int(FRESH_MARGIN_S) - 3, MAN_LOW)  # right after the call: maybe a report from mid-sequence
+    a = d.report(2, MAN_LOW)  # a fresh report 1.5-2 s after the send: counted, but the fork verifies first
     assert not a.not_applied and d.st.cand is None and a.reason == "waiting"
-    a = d.report(int(FRESH_MARGIN_S) + 27)
-    assert a.not_applied and d.st.cand is None
+    assert d.report(62).reason == "fork_verify" and d.sends() == [(0, REQ_HIGH)]
+    a = d.report(int(FORK_VERIFY_S))
+    assert a.not_applied and (a.kind, a.reason) == ("send", "not_applied")
+
+
+def test_the_fork_verify_wait_is_only_for_speeds():  # Auto isn't verified by the fork: the usual resend
+    d = settled(MAN_MED, A)
+    d.tick(0)
+    d.report(30)
+    assert d.report(60).reason == "resend"
 
 
 def test_reports_during_our_call_are_never_judged_nor_a_person():
@@ -687,8 +700,9 @@ def test_reports_during_our_call_are_never_judged_nor_a_person():
         assert a.reason in ("waiting", "sending") and (a.not_applied, a.person, st.cand) == (False, False, None)
     st = send_done(st, REQ_HIGH, True, T0 + timedelta(seconds=60))
     assert not st.in_flight and st.done_at == T0 + timedelta(seconds=60)
-    obs = FanObs(True, T0 + timedelta(seconds=80), True, "manual", "low", False, "poll", 1)
-    st, a = step(st, H, False, obs, ACTIVE, T0 + timedelta(seconds=80), defer=True)
+    later = T0 + timedelta(seconds=60 + FORK_VERIFY_S + 10)
+    obs = FanObs(True, later, True, "manual", "low", False, "poll", 1)
+    st, a = step(st, H, False, obs, ACTIVE, later, defer=True)
     assert a.not_applied and st.not_applied and st.hold_until is None
 
 
@@ -780,8 +794,12 @@ def test_not_applied_is_reported_once_per_incident_not_per_poll():  # review: co
     d = settled(AUTO_SLEEP, H)
     d.rsc = 1
     d.tick(0)
-    assert d.report(30, MAN_LOW).not_applied
-    assert not d.report(45).not_applied and d.st.not_applied  # the same verdict, still standing: not counted again
+    assert not d.report(30, MAN_LOW).not_applied  # the fork verifies first
+    st = d.st
+    for i, s in enumerate((int(FORK_VERIFY_S) + 5, int(FORK_VERIFY_S) + 20)):  # busy: nothing resent in between
+        at = T0 + timedelta(seconds=s)
+        st, act = step(st, H, False, FanObs(True, at, True, "manual", "low", False, "poll", 1), ACTIVE, at, busy=True)
+        assert act.not_applied is (i == 0) and st.not_applied  # the same verdict, still standing: not counted again  # the same verdict, still standing: not counted again
 
 
 def test_shadow_unchanged_polls_of_a_purifier_already_elsewhere_are_no_verdict():  # review: false positives
@@ -817,10 +835,109 @@ def test_the_new_state_round_trips_and_a_restart_ends_the_call():
 def test_issue_30_with_reports_since_command_none_throughout():  # live fans read None until the fork's first command
     d = settled(AUTO_SLEEP, H)  # d.rsc stays None
     d.tick(0)
-    a = d.report(30, MAN_LOW)
-    assert a.not_applied and d.st.cand is None  # by change and time alone
-    for s in range(60, 1800, 30):
+    assert not d.report(30, MAN_LOW).not_applied and d.st.cand is None  # the fork verifies first
+    assert d.report(60).reason == "fork_verify"
+    a = d.report(90)
+    assert a.not_applied and d.st.cand is None  # by change and time alone (no count)
+    for s in range(120, 1800, 30):
         d.report(s, AUTO_SLEEP if d.st.released else MAN_LOW)
     reasons = [a.reason for _, a in d.log if a.kind == "send"]
     assert reasons[0] == "two_reports" and reasons[1] == "not_applied" and reasons[-1] == "budget"
     assert set(reasons[2:-1]) <= {"resend", "not_applied"} and "hold_started" not in d.kinds()
+
+
+# ---------- beta.5: real overnight timings (home-assistant research/winix-traces, Room B,/07) ----------
+def _replay(target: Speed, start: str, done: str, reports: list[tuple[str, Report, int | None]]):
+    """Our send's call from `start` to `done` (the trace's first request and the end of its last), then the fan's
+    reports as Home Assistant got them (time, report, reports_since_command as the fixed fork counts it). Returns
+    [(seconds after the call returned, action)]."""
+    utc = lambda s: datetime.fromisoformat(s + "+00:00")  # noqa: E731
+    t0, t1 = utc(start), utc(done)
+    d = settled(AUTO_SLEEP, target)
+    st, a = step(d.st, target, False, _obs(AUTO_SLEEP, d.reported), ACTIVE, t0, defer=True)
+    assert a.kind == "send"
+    st = send_done(mark_sent(st, a.payload, t0), a.payload, True, t1)
+    out = []
+    for when, rep, rsc in reports:
+        at = utc(when)
+        st, a = step(st, target, False, FanObs(True, at, rep.on, rep.preset, rep.airflow, rep.plasmawave, "poll", rsc),
+                     ACTIVE, at, defer=True)
+        out.append(((at - t1).total_seconds(), a))
+        if a.kind == "send":
+            st = send_done(mark_sent(st, a.payload, at), a.payload, True, at + timedelta(seconds=1))
+    return out
+
+
+def test_real_failure_room_b_22_20_53_medium():
+    # the first report (made 0.5 s after the switch to Manual, while the speed request was in flight) says Manual ·
+    # Low; it reaches HA 31 s later. The fork (beta.3) verifies and resends first; if that fails too, Air control
+    # judges it not applied at the first report >= FORK_VERIFY_S after the call, and resends. Never a hold.
+    out = _replay(M, "2026-12-07T06:20:53.578", "2026-12-07T06:20:54.144", [
+        ("2026-12-07T06:20:54.240", AUTO_SLEEP, 0),  # a report from before the command, served again
+        ("2026-12-07T06:21:25.458", MAN_LOW, 1),
+        ("2026-12-07T06:21:56.876", MAN_LOW, 1),
+        ("2026-12-07T06:22:28.835", MAN_LOW, 1),
+        ("2026-12-07T06:23:00.442", MAN_LOW, 1),
+    ])
+    before = [a for s, a in out if s < FORK_VERIFY_S]
+    assert all(a.kind == "none" and not a.not_applied and not a.person for a in before)  # nobody but the fork resends
+    (first,) = [(s, a) for s, a in out if a.not_applied]
+    assert first[0] >= FORK_VERIFY_S and first[1].kind == "send" and first[1].payload == REQ_MED
+    assert not any(a.kind == "hold_started" for _, a in out)
+
+
+def test_real_failure_room_b_06_13_55_high():
+    out = _replay(H, "2026-12-07T14:13:55.288", "2026-12-07T14:13:55.745", [
+        ("2026-12-07T14:14:17.617", MAN_LOW, 1),  # the first report, 22 s after the send: Manual · Low
+        ("2026-12-07T14:14:48.535", MAN_LOW, 1),
+        ("2026-12-07T14:15:19.392", MAN_LOW, 1),  # 84 s: the fork may still be verifying
+        ("2026-12-07T14:15:50.526", MAN_LOW, 1),  # 115 s: not applied, resent
+    ])
+    assert [a.reason for _, a in out] == ["waiting", "spacing", "fork_verify", "not_applied"]
+    assert out[-1][1].not_applied and out[-1][1].payload == REQ_HIGH and not any(a.person for _, a in out)
+
+
+def test_a_fresh_report_1_5_s_after_the_send_confirms_it():  # overnight: first reports reached HA 1.5-32 s after
+    out = _replay(M, "2026-12-07T07:24:59.000", "2026-12-07T07:24:59.600", [
+        ("2026-12-07T07:25:00.500", MAN_MED, 1),
+        ("2026-12-07T07:25:31.000", MAN_MED, 1),
+    ])
+    assert [a.reason for _, a in out] == ["satisfied", "satisfied"] and not any(a.kind != "none" for _, a in out)
+    st = ExecState(mode=ACTIVE, before=AUTO_SLEEP, last_request=REQ_MED, pending=True, done_at=T0)
+    assert fresh(st, MAN_LOW, T0 + timedelta(seconds=1.5), 1) and fresh(st, MAN_LOW, T0 + timedelta(seconds=1.5), None)
+
+
+def test_fork_resent_at_59_s_air_control_waits_for_the_report_after_it():  # fork 2.0.3-bd.6-beta.3 figures
+    """Our Medium lands at Low; the fork's verify resends it 59 s after our call returned and reads 0 until a report
+    made after that resend arrives. Air control neither judges nor resends meanwhile; the report after the fork's
+    resend decides: Medium (applied: nothing more) or Low again (not applied: Air control resends)."""
+    assert FORK_VERIFY_S > 81  # the fork's worst case: its resend's request finished ~81 s after our call returned
+    for after, sends in ((MAN_MED, 1), (MAN_LOW, 2)):
+        d = settled(AUTO_SLEEP, M)
+        d.tick(0)
+        d.report(30, MAN_LOW, rsc=1)  # the first fresh report: Low (the fork checks it and resends at 59 s)
+        acts = [d.report(s, MAN_LOW, rsc=0) for s in (60, 90, 120, 150)]  # its resend in flight / not yet reported
+        assert all(a.kind == "none" and not a.not_applied and not a.person for a in acts)
+        assert [a.reason for a in acts][1:] == ["no_report"] * 3  # two reports and > FORK_VERIFY_S: still no resend
+        a = d.report(170, after, rsc=1)  # the purifier's report made after the fork's resend
+        assert len(d.sends()) == sends and (a.kind == "send") is (sends == 2) and a.not_applied is (sends == 2)
+        assert d.st.hold_until is None
+
+
+def test_a_silent_purifier_with_a_count_of_0_is_resent_after_the_verdict_window():
+    d = settled(MAN_LOW, M)  # already Low: Medium never reported, nothing new reported at all
+    d.tick(0)
+    reasons = [(s, d.report(s, rsc=0).reason) for s in range(30, 391, 30)]
+    assert ("no_report" in dict(reasons).values()) and [s for s, why in reasons if why == "resend"] == [int(VERDICT_WINDOW_S)]
+    assert len(d.sends()) == 2
+
+
+@pytest.mark.parametrize("urgent, at_s", [(True, int(URGENT_SILENT_S)), (False, int(VERDICT_WINDOW_S))])
+def test_a_silent_purifier_an_alerts_turbo_is_resent_after_2_min_others_after_6(urgent, at_s):  # review of beta.5
+    assert FORK_VERIFY_S <= URGENT_SILENT_S < VERDICT_WINDOW_S  # the fork's own resend still comes first
+    d = settled(AUTO_SLEEP, T)  # an alert's Turbo; the purifier then says nothing new (the fork's count stays 0)
+    d.urgent = urgent
+    d.tick(0)
+    reasons = [(s, d.report(s, rsc=0).reason) for s in range(30, 391, 30)]
+    resends = [s for s, why in reasons if why == "resend"]
+    assert resends[0] == at_s and all(why in ("waiting", "fork_verify", "no_report") for s, why in reasons if s < at_s)
