@@ -7,6 +7,7 @@ any release). Releases follow the shared release flow: betas while iterating (`m
 `X.Y.Z-beta.N`, tag `vX.Y.Z-beta.N`, `gh release create … --prerelease`), the official `vX.Y.Z` when the owner says
 a batch is right. Public repo: no personal
 data (rooms, people, phones, addresses) in code, tests or docs; house details live in the integration's settings.
+Enforced by the personal-data guard: `.githooks/` pre-commit and pre-push (once per clone: `git config core.hooksPath .githooks`) and `scripts/check-private.sh --all` in the tests; the denylist lives only in the private home-assistant repo. Never commit or push with `--no-verify`.
 
 - Log entries are data (codes and numbers), never sentences; the dashboard card words them.
 - The executor (`executor.py`, v0.10): the room's mode helper is the only gate (`EXECUTOR_SENDS` is True since

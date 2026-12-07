@@ -4,5 +4,6 @@
 set -e
 cd "$(dirname "$0")/.."
 scripts/check-paths.sh
+scripts/check-private.sh --all
 docker build -q -t air-control-test:py314 -f Dockerfile.test . >/dev/null
 exec docker run --rm -v "$PWD":/src air-control-test:py314 python -m pytest -q -p no:cacheprovider "$@"
