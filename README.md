@@ -64,11 +64,13 @@ changing the speed); `tests/sim.py` runs the rules minute by minute against a on
 ## License
 MIT
 
-### VOC burst in a dark room (v0.6.0)
+### VOC burst (v0.6.0; daylight too since 0.10.0-beta.6)
 **The problem:** in a dark room Winix's Auto drops to its sleep airflow whatever it smells (seen 2026-12-02: living
 room dark, VOC 223, fan at Sleep), and waking it to Auto doesn't help (it goes straight back to Sleep). **The rule:**
 in the dark, a sharp VOC rise (AirGradient, local) runs **Medium** until it fades, at most **45 min**, then hands back
-to Winix's Auto. In daylight Winix's own Auto stays in charge. From the indoor-air review of 2026-12-02 (`floors.py`;
+to Winix's Auto. **Since 0.10.0-beta.6 it starts in daylight too** (owner, 2026-12-07: during midday cooking VOC rose
+212 → 311 and neither purifier sharing that monitor came on; Winix's own odour sensor barely reacted); a room can be
+set to start it only in the dark, the earlier default. From the indoor-air review of 2026-12-02 (`floors.py`;
 `tests/test_floors.py` follows its scenarios). Medium, never more: a thin carbon pre-filter adds little; High/Turbo
 cost noise and carbon. PM2.5 still wins when it asks for more; a PM2.5 alert overrides everything.
 
@@ -76,7 +78,7 @@ cost noise and carbon. PM2.5 still wins when it asks for more; a PM2.5 alert ove
 |---|---|---|
 | V0 | VOC unknown or stale; or within 45 min after the monitor returns from a gap ≥ 5 min (or reports 0) | no burst; baseline history cleared |
 | V1 | baseline B = median of the last 60 min, leaving out the newest 10 (≥ 20 readings) | — |
-| V2 | the purifier's light sensor reads dark (≤ 10; continues if the light comes on) and VOC ≥ 150 and VOC − B ≥ 80 for 2 readings (bedrooms 22–07: ≥ 200 and ≥ 120) | Medium; B0 frozen, peak tracked (`voc_burst`) |
+| V2 | (rooms set to dark only: the purifier's light sensor reads dark, ≤ 10; continues if the light comes on) VOC ≥ 150 and VOC − B ≥ 80 for 2 readings (bedrooms 22–07: ≥ 200 and ≥ 120) | Medium; B0 frozen, peak tracked (`voc_burst`) |
 | V3 | VOC < max(120, B0 + 30), or VOC < B0 + 0.3 × (peak − B0) | Auto after the usual hold, regardless of the outdoor PM2.5 gate (`voc_clear`) |
 | V4 | not cleared after 45 min | Auto; advice `air_room` (or `range_hood` with PM2.5 ≥ 15, `keep_closed` with outdoor PM2.5 ≥ 15); no new burst for 60 min (`voc_vent`) |
 | V6 | CO₂ ≥ 1000 ppm for 10 min with VOC ≥ 150 | advice only (`air_room` / `keep_closed`) |
@@ -87,7 +89,8 @@ plan sensor's `advice` says `source_in_room`. It ends when the speed leaves High
 doesn't arm it. In bedrooms at night the cap keeps High at Medium, so it doesn't act there.
 
 Per-room settings: Settings → Air control → **Configure** → **Per-room rules**: which rooms use it (default: all)
-and which may also start it in daylight (default: none). **Configure → Add a purifier** adds a room later, with the
+and which start it only in the dark (default: none; `voc_dark_rooms`; the earlier "daylight too" list is no longer
+used). **Configure → Add a purifier** adds a room later, with the
 same questions as set-up; the other rooms keep what they've learned. A room without its own monitor can use a nearby
 room's PM2.5 sensor (its VOC and CO₂ then come from that monitor; the dark check uses the room's own purifier). The plan sensor shows `floor` ("medium" while the rule holds the room, including the
 hold before stepping down), `floor_reason`, `floor_end`, `voc_base`, `voc_warming`, `advice`, so automations can act

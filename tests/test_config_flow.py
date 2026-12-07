@@ -62,10 +62,10 @@ async def test_add_purifier_appends_room_and_keeps_the_others(hass):
 
 async def test_add_purifier_joins_an_explicit_voc_list_and_keeps_other_options(hass):
     _kitchen_fan(hass)
-    entry = _entry(hass, {"voc_rooms": ["fan.winix_living_room"], "voc_day_rooms": ["fan.winix_living_room"]})
+    entry = _entry(hass, {"voc_rooms": ["fan.winix_living_room"], "voc_dark_rooms": ["fan.winix_living_room"]})
     r = await _to_add_room(hass, entry, bedroom=True)
     await hass.config_entries.options.async_configure(r["flow_id"], {"name": "Kitchen", "pm25": "sensor.airgradient_living_room_pm2_5"})
-    assert entry.options == {"voc_rooms": ["fan.winix_living_room", "fan.winix_kitchen"], "voc_day_rooms": ["fan.winix_living_room"]}
+    assert entry.options == {"voc_rooms": ["fan.winix_living_room", "fan.winix_kitchen"], "voc_dark_rooms": ["fan.winix_living_room"]}
     assert entry.data["bedrooms"] == ["fan.winix_kitchen"] and entry.data["rooms"][1]["bedroom"] is True
 
 
@@ -83,8 +83,8 @@ async def test_rules_step_keeps_working(hass):
     r = await hass.config_entries.options.async_init(entry.entry_id)
     r = await hass.config_entries.options.async_configure(r["flow_id"], {"next_step_id": "rules"})
     assert r["step_id"] == "rules"
-    r = await hass.config_entries.options.async_configure(r["flow_id"], {"voc_rooms": [], "voc_day_rooms": []})
-    assert entry.options == {"voc_rooms": [], "voc_day_rooms": []}
+    r = await hass.config_entries.options.async_configure(r["flow_id"], {"voc_rooms": [], "voc_dark_rooms": []})
+    assert entry.options == {"voc_rooms": [], "voc_dark_rooms": []}
 
 
 async def test_notifications_pick_a_notify_action_or_none(hass):

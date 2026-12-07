@@ -8,7 +8,7 @@ every 15 minutes and on start, applies the decision, and persists the state. Rul
 1. room sensor unknown or stale -> back to Winix Auto (fail toward quiet and safe)
 2. PM2.5 alert active (1-hour mean, see alerts.py) -> Turbo at once, no step-down while it lasts
 3. target band from the 1-minute reading: Medium >= 15, High >= 25, Turbo >= 37.5
-3b. floor (floors.py): at least Medium for a VOC burst (rooms where it's on; by default starting only in the dark),
+3b. floor (floors.py): at least Medium for a VOC burst (rooms where it's on; daylight too unless the room is set to dark only),
    at most 45 min; a VOC-entered Medium returns to Auto regardless of the outdoor gate (it was never about particles)
 4. bedroom at night: High capped to Medium (Turbo stays allowed for spikes)
 4c. no effect: raised into High, and PM2.5 hasn't fallen 20 % within 10 min -> a source in the room; no climb to

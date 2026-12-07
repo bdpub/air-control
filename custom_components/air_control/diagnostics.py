@@ -30,7 +30,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
                 "voc_samples": len(r.voc_samples),
                 "voc_warm_until": str(r.voc_warm_until) if r.voc_warm_until else None,
                 "sensors": {"pm25": r.conf.pm25, "voc": r.conf.voc, "light": r.conf.light, "co2": r.conf.co2},
-                "rules": {"voc_burst": fan in coord.voc_rooms, "daylight_too": fan in coord.voc_day_rooms},
+                "rules": {"voc_burst": fan in coord.voc_rooms, "dark_only": fan in coord.voc_dark_rooms},
                 "executor": {
                     "mode": coord.room_mode(r),
                     "sends": EXECUTOR_SENDS,

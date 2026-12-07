@@ -190,7 +190,7 @@ def test_state_round_trips_through_the_store_encoding():
     assert isinstance(enc["voc_started_at"], str)
 
 
-# dark-only (the default in the integration): a burst starts only in the dark, and continues if the light comes on
+# dark only (a per-room option since 0.10.0-beta.6; the default before): starts only in the dark, continues if the light comes on
 def test_voc_burst_dark_only():
     vocs = [300] * 6 + [100] * 12
     lit = replay([{"voc": v, "brightness": LIT} for v in vocs], room={"voc_dark_only": True}, history=warm_history(80))
@@ -203,3 +203,10 @@ def test_voc_burst_dark_only():
     assert first(run, "voc_clear") is not None
     unknown = replay([{"voc": v} for v in vocs], room={"voc_dark_only": True}, history=warm_history(80))
     assert all(s == A for _, s, _, _ in unknown)  # brightness unknown: don't guess
+
+
+def test_voc_burst_starts_in_daylight_by_default():  # owner 2026-12-07 (issue #37): daylight too, every room
+    vocs = [311] * 6 + [100] * 12
+    run = replay([{"voc": v, "brightness": LIT} for v in vocs], history=warm_history(212))
+    assert first(run, "voc_burst") is not None and run[3][1] == M  # lit room, default settings: Medium
+    assert first(run, "voc_clear") is not None

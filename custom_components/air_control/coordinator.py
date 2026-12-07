@@ -326,8 +326,9 @@ class AirControl:
         self._monitor_lock = asyncio.Lock()
         # per-room rules (Settings → Air control → Configure). Default: VOC bursts in every room
         self.voc_rooms: set[str] = set(entry.options.get("voc_rooms", list(self.rooms)))
-        # VOC bursts start only in the dark, except in rooms listed here (daylight too)
-        self.voc_day_rooms: set[str] = set(entry.options.get("voc_day_rooms", []))
+        # VOC bursts start in daylight too (owner, 2026-12-07, issue #37), except in rooms listed here (dark only);
+        # the old opt-in list "voc_day_rooms" (daylight too, default none) is ignored
+        self.voc_dark_rooms: set[str] = set(entry.options.get("voc_dark_rooms", []))
         self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, f"air_control.{entry.entry_id}")
         self._unsubs: list[CALLBACK_TYPE] = []
         self._listeners: list[Callable[[], None]] = []
@@ -642,7 +643,7 @@ class AirControl:
             voc=_fresh(self.hass.states.get(room.conf.voc) if room.conf.voc else None, now, self.cfg.sensor_stale_s),
             brightness=_fresh(self.hass.states.get(room.conf.light) if room.conf.light else None, now, 3600),
             voc_rule=room.conf.fan in self.voc_rooms,
-            voc_dark_only=room.conf.fan not in self.voc_day_rooms,
+            voc_dark_only=room.conf.fan in self.voc_dark_rooms,
             voc_base=voc_baseline(room.voc_samples, now),
             voc_warming=room.voc_warm_until is not None and now < room.voc_warm_until,
             co2=_fresh(self.hass.states.get(room.conf.co2) if room.conf.co2 else None, now, self.cfg.sensor_stale_s),

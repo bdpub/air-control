@@ -1,8 +1,9 @@
 """A floor under the PM2.5 ladder: a reason to run at least Medium that isn't particles. Pure: no clock, no I/O.
 
 From the indoor-air review of 2026-12-02 (research/voc-review in the owner's home-assistant repo):
-- **VOC burst** (rooms where it's on; by default only starting in the dark, owner 2026-12-02: the problem to solve
-  is Winix dropping to sleep airflow in the dark): a sharp rise above the room's own recent baseline asks for Medium, never more (a thin
+- **VOC burst** (rooms where it's on; it may start in daylight too, owner 2026-12-07 (issue #37: cooking at midday
+  raised VOC 212 -> 311 and neither purifier sharing that monitor came on); rooms set to "dark only" start it only
+  when the purifier's light sensor reads dark, the 2026-12-02 default): a sharp rise above the room's own recent baseline asks for Medium, never more (a thin
   carbon pre-filter adds little; High/Turbo cost noise and carbon). Ends when the excess has mostly decayed, or after
   45 min, when it hands over to ventilation advice and pauses for an hour.
 - **Ventilation advice** (no speed change): after a capped burst, or CO₂ >= 1000 ppm for 10 min with VOC >= 150
@@ -44,7 +45,7 @@ class FloorConfig:
     min_samples: int = 20
     gap_s: float = 5 * 60
     warmup_s: float = 45 * 60
-    # dark-only rooms: a burst starts only when the purifier's light sensor reads dark (lit ~25-30, dark 1-3)
+    # rooms set to dark only: a burst starts only when the purifier's light sensor reads dark (lit ~25-30, dark 1-3)
     dark_max: float = 10
     # V6
     co2_high: float = 1000  # Health Canada residential 24 h guideline; UBA: below 1000 harmless

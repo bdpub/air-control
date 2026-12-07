@@ -36,10 +36,10 @@
       },
       "rules": {
         "title": "Air control: per-room rules",
-        "description": "VOC burst: when the purifier's room is dark (Winix Auto would stay at its sleep airflow) and VOC rises sharply above the room's own last hour (150+ and 80+ above it; bedrooms at night 200+ and 120+), run Medium until it fades, at most 45 min, then suggest airing the room. Tick rooms below to let it start in daylight too.",
+        "description": "VOC burst: when VOC rises sharply above the room's own last hour (150+ and 80+ above it; bedrooms at night 200+ and 120+), run Medium until it fades, at most 45 min, then suggest airing the room. It starts in daylight too (Winix's own odour sensor may not react, e.g. to cooking); tick rooms below to start it only in the dark (when Winix Auto stays at its sleep airflow).",
         "data": {
           "voc_rooms": "Purifiers that use \"VOC burst\"",
-          "voc_day_rooms": "Purifiers whose VOC burst may also start in daylight (otherwise only in the dark)"
+          "voc_dark_rooms": "Purifiers whose VOC burst starts only in the dark (otherwise also in daylight)"
         }
       },
       "add_purifier": {

@@ -147,20 +147,22 @@ class AirControlOptionsFlow(OptionsFlow):
         return self.async_show_form(step_id="notifications", data_schema=schema)
 
     async def async_step_rules(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Which rooms use "VOC burst" (Medium, at most 45 min), and which may also start it in daylight."""
+        """Which rooms use "VOC burst" (Medium, at most 45 min), and which start it only in the dark (owner, 2026-12-07,
+        issue #37: daylight too is the default now; the old "daylight too" list, voc_day_rooms, is dropped)."""
         rooms = self.config_entry.data.get("rooms", [])
         fans = [r["fan"] for r in rooms]
         if user_input is not None:
             pick = lambda k: [f for f in user_input.get(k, []) if f in fans]  # noqa: E731
-            return self.async_create_entry(data={**self.config_entry.options, "voc_rooms": pick("voc_rooms"), "voc_day_rooms": pick("voc_day_rooms")})
+            kept = {k: v for k, v in self.config_entry.options.items() if k != "voc_day_rooms"}
+            return self.async_create_entry(data={**kept, "voc_rooms": pick("voc_rooms"), "voc_dark_rooms": pick("voc_dark_rooms")})
         opts = self.config_entry.options
         voc = opts.get("voc_rooms", fans)
         sel = EntitySelector(EntitySelectorConfig(domain="fan", multiple=True, include_entities=fans))
-        day = opts.get("voc_day_rooms", [])
+        dark = opts.get("voc_dark_rooms", [])
         schema = vol.Schema(
             {
                 vol.Optional("voc_rooms", default=voc): sel,
-                vol.Optional("voc_day_rooms", default=day): sel,
+                vol.Optional("voc_dark_rooms", default=dark): sel,
             }
         )
         return self.async_show_form(step_id="rules", data_schema=schema)
