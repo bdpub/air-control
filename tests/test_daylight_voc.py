@@ -25,7 +25,8 @@ def _readings(hass, voc: float) -> None:
     hass.states.async_set(VOC, str(voc))
     for room in ("room_a", "room_b"):
         hass.states.async_set(f"sensor.winix_{room}_ambient_brightness", "28")  # lit: daytime
-        hass.states.async_set(f"fan.winix_{room}", "on", {"preset_mode": "Auto (PlasmaWave off)", "airflow": "sleep"})
+        hass.states.async_set(f"fan.winix_{room}", "on", {"preset_mode": "Auto (PlasmaWave off)", "airflow": "sleep",
+                                                          "command_state": None, "command_outcome": None, "command_id": None})
 
 
 @pytest.mark.parametrize("dark_rooms, medium", [([], {"room_a", "room_b"}), (["fan.winix_room_b"], {"room_a"})])

@@ -25,11 +25,10 @@ from .model import RoomState, Snapshot
 
 @dataclass(frozen=True)
 class FloorConfig:
-    # VOC burst (V2): VOC >= enter and VOC - baseline >= rise, for confirm_s; bedrooms at night need more
+    # VOC burst (V2): VOC >= enter and VOC - baseline >= rise, for confirm_s; none in bedrooms at night (owner,
+    # 2026-12-07, issue #37: replaces the stricter night thresholds 200/120; PM2.5 rules and alerts still apply)
     enter: float = 150
     rise: float = 80
-    night_enter: float = 200
-    night_rise: float = 120
     confirm_s: float = 60  # two consecutive minute readings
     # V3: cleared when VOC < max(exit_floor, B0 + exit_margin) or VOC < B0 + decay * (peak - B0)
     exit_floor: float = 120
@@ -98,6 +97,8 @@ def voc_burst(snap: Snapshot, st: RoomState, night: bool, cfg: FloorConfig = FLO
     if r.voc is None or r.voc_warming:  # V0: no reading, or the monitor is re-learning after a restart
         return replace(st, voc_on=False, voc_above_since=None), ("voc_clear" if st.voc_on else "")
     v = r.voc
+    if _night_bedroom(snap, night):  # no VOC bursts in bedrooms at night; one running at 22:00 ends
+        return replace(st, voc_on=False, voc_above_since=None), ("voc_clear" if st.voc_on else "")
     if st.voc_on:
         b0 = st.voc_b0 if st.voc_b0 is not None else 100.0
         peak = max(st.voc_peak or v, v)
@@ -112,8 +113,7 @@ def voc_burst(snap: Snapshot, st: RoomState, night: bool, cfg: FloorConfig = FLO
     if r.voc_dark_only and not (r.brightness is not None and r.brightness <= cfg.dark_max):
         return replace(st, voc_above_since=None), ""  # dark-only room in daylight: Winix's own Auto is in charge
     b = r.voc_base
-    enter, rise = (cfg.night_enter, cfg.night_rise) if _night_bedroom(snap, night) else (cfg.enter, cfg.rise)
-    if b is None or v < enter or v - b < rise:  # V2 not met
+    if b is None or v < cfg.enter or v - b < cfg.rise:  # V2 not met
         return replace(st, voc_above_since=None), ""
     since = st.voc_above_since or now
     if (now - since).total_seconds() < cfg.confirm_s:

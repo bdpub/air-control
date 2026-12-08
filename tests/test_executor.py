@@ -13,8 +13,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from custom_components.air_control.executor import (
-    ACTIVE, FALLBACK, FORK_VERIFY_S, OFF, RELEASE_TRIES, SHADOW, URGENT_SILENT_S, VERDICT_WINDOW_S, Action, ExecState, FanObs, LegacyCmd, Report,
-    fresh, from_dict, legacy_from_row, mark_sent, mismatch, parse_preset, request_for, restarted, satisfied, send_done,
+    ACTIVE, FALLBACK, FORK_BUSY_MAX_S, OFF, RELEASE_TRIES, SHADOW, VERDICT_WINDOW_S, Action, ExecState, FanObs, LegacyCmd, Report,
+    fallback, fork_busy, fresh, from_dict, legacy_from_row, mark_sent, matches, mismatch, parse_preset, request_for, restarted, satisfied, send_done,
     step, to_dict,
 )
 from custom_components.air_control.model import RoomObs, RoomState, Snapshot, Speed
@@ -48,12 +48,43 @@ class Drive:
         self.legacy: tuple[LegacyCmd, ...] = ()
         self.source: str | None = None  # the fork's state_source (poll | optimistic)
         self.rsc: int | None = None  # the fork's reports_since_command
+        # the fork's command state machine (2.0.3-bd.7). Emulated by default: after our send, each report carries our
+        # command_id: confirmed when it shows the request; a wrong first report makes it resend (verifying), and a wrong
+        # report after that settles not_applied (its resend didn't help). `cmd` = (state, outcome, id) overrides it;
+        # `fork` = False: an older fork (no attributes)
+        self.cmd: tuple[str | None, str | None, str | None] | None = None
+        self.fork = True
+        self.n = 0
+        self.seen: dict[str, int] = {}  # reports seen per command id (the emulation's)
+        self.final: dict[str, str] = {}  # its settled outcome per command id
+        self.miss = "not_applied"  # the emulated outcome of a command the purifier doesn't show (or "no_report")
+        self.night_until: datetime | None = None  # a bedroom at night: when the night ends (the coordinator's)
+
+    def _fork_view(self, f: Report) -> tuple[str | None, str | None, str | None]:
+        if self.cmd is not None:
+            return self.cmd
+        st = self.st
+        if st.send_id is None or st.last_request is None or "mode" not in st.last_request:
+            return None, None, None
+        if st.send_id in self.final:  # an outcome is final for its command
+            return "settled", self.final[st.send_id], st.send_id
+        if matches(st.last_request, f):
+            self.final[st.send_id] = "confirmed"
+            return "settled", "confirmed", st.send_id
+        n = self.seen[st.send_id] = self.seen.get(st.send_id, 0) + (self.reported is not None)
+        if n <= 1:
+            return "verifying", None, st.send_id
+        self.final[st.send_id] = self.miss
+        return "settled", self.miss, st.send_id
 
     def _step(self, s: int) -> Action:
         f = self.fan
-        obs = (FanObs(self.available, self.reported, f.on, f.preset, f.airflow, f.plasmawave, self.source, self.rsc)
-               if self.available else FanObs(False))
-        self.st, a = step(self.st, self.target, self.urgent, obs, self.mode, T0 + timedelta(seconds=s), legacy=self.legacy)
+        state, outcome, cid = self._fork_view(f)
+        obs = (FanObs(self.available, self.reported, f.on, f.preset, f.airflow, f.plasmawave, self.source, self.rsc,
+                      state, outcome, cid, self.fork) if self.available else FanObs(False))
+        self.n += 1
+        self.st, a = step(self.st, self.target, self.urgent, obs, self.mode, T0 + timedelta(seconds=s), legacy=self.legacy,
+                          cid=f"cmd{self.n}", night_until=self.night_until)
         self.log.append((s, a))
         return a
 
@@ -162,12 +193,11 @@ def test_a_persons_manual_change_while_our_auto_is_pending_is_not_ours():
 def test_unchanged_reports_after_a_send_resend_once_spacing_allows():
     d = settled(AUTO_LOW, M)
     d.tick(0)
-    assert d.report(20).reason == "waiting"
-    assert d.report(50).reason == "spacing"  # two unsatisfied reports, but only 50 s since the send
-    assert d.tick(60).reason == "fork_verify"  # 60 s since the send; a speed: the fork verifies it first (beta.5)
-    assert d.report(80).reason == "fork_verify"
-    a = d.report(90)
-    assert (a.kind, a.reason, a.payload) == ("send", "resend", REQ_MED)
+    assert d.report(20).reason == "waiting"  # the fork verifies (and resends) first
+    assert d.report(50).reason == "spacing"  # the fork: not applied; but only 50 s since the send
+    assert d.tick(60).reason == "spacing"  # 60 s since the send, but no report yet that could show it
+    a = d.report(80)
+    assert (a.kind, a.reason, a.payload) == ("send", "not_applied", REQ_MED)
 
 
 def test_no_resend_from_a_sensor_step_just_before_the_poll_that_shows_it():  # review S3
@@ -177,7 +207,7 @@ def test_no_resend_from_a_sensor_step_just_before_the_poll_that_shows_it():  # r
     d.tick(58)  # sent at 58 s
     assert d.report(60).reason == "waiting"  # the old state, polled 2 s after the send
     assert d.report(90, r("manual", "low")).reason == "spacing"  # half-updated, 32 s after the send
-    assert d.tick(118).reason == "fork_verify"  # a sensor step 60 s after the send: the fork's verify comes first
+    assert d.tick(118).reason == "spacing"  # a sensor step: 60 s since the send, but the last report was at 32 s
     assert d.report(120, MAN_MED).reason == "satisfied"
     assert len(d.sends()) == 1
 
@@ -343,17 +373,17 @@ def test_sends_are_at_least_60_s_apart():
 def test_budget_counts_only_resends_of_the_same_target():
     d = settled(AUTO_LOW, T)  # a purifier that never takes the command
     s = 0
-    while s < 500:
+    while s < 400:
         d.report(s)
         s += 30
     sends = d.sends()
-    assert [x for x, _ in sends] == [0, 90, 180, 270, 360, 450]  # the first, 4 resends, then Auto once
-    assert [a.reason for _, a in d.log if a.kind == "send"] == ["two_reports"] + ["resend"] * 4 + ["budget"]
+    assert [x for x, _ in sends] == [0, 60, 120, 180, 240, 300]  # the first, 4 resends, then Auto once
+    assert [a.reason for _, a in d.log if a.kind == "send"] == ["two_reports"] + ["not_applied"] * 4 + ["budget"]
     (rel,) = [(x, a) for x, a in d.log if a.reason == "budget" and a.kind == "send"]
-    assert rel[0] == 450 and rel[1].payload == REQ_AUTO and rel[1].refused == REQ_TURBO
-    assert rel[1].until == T0 + timedelta(seconds=90 + 3600) and "budget_hit" not in d.kinds()
-    assert d.report(600).reason == "budget" and d.report(3660).reason == "budget"  # Winix's Auto stands in
-    a = d.report(3690)  # the hour since the first resend is over: the target again (after Auto: not a resend)
+    assert rel[0] == 300 and rel[1].payload == REQ_AUTO and rel[1].refused == REQ_TURBO
+    assert rel[1].until == T0 + timedelta(seconds=60 + 3600) and "budget_hit" not in d.kinds()
+    assert d.report(600).reason == "budget" and d.report(3630).reason == "budget"  # Winix's Auto stands in
+    a = d.report(3660)  # the hour since the first resend is over: the target again (after Auto: not a resend)
     assert a.kind == "send" and a.reason == "two_reports" and a.payload == REQ_TURBO
 
 
@@ -613,103 +643,10 @@ def test_mismatch_is_our_mode_at_another_speed(req, rep, out):
     assert mismatch(req, rep) is out
 
 
-@pytest.mark.parametrize("before, rep, after_s, rsc, out", [
-    (AUTO_SLEEP, MAN_LOW, 30, None, True),  # no count (restart, rollback): a change since the send is fresh
-    (AUTO_SLEEP, MAN_LOW, 1.5, None, True),  # ... at any time after the call returned (no fixed margin, beta.5)
-    (AUTO_SLEEP, MAN_LOW, 1.5, 1, True),  # counted by Winix: fresh at once (first reports reached HA 1.5-32 s after)
-    (AUTO_SLEEP, MAN_LOW, 30, 0, False),  # counted 0 (fork beta.3 counts from the request's start): no report yet
-    (AUTO_SLEEP, MAN_LOW, 2, 1, True),
-    (MAN_LOW, MAN_LOW, 30, None, False),  # no change since the send and not counted: not judged
-    (MAN_LOW, MAN_LOW, 30, 0, False),
-    (MAN_LOW, MAN_LOW, 30, 2, True),
-    (AUTO_SLEEP, MAN_LOW, -5, 2, False),  # before the call returned (its count is the previous command's)
-])
-def test_fresh_is_time_and_change_after_the_call_confirmed_by_reports_since_command(before, rep, after_s, rsc, out):
-    st = ExecState(mode=ACTIVE, before=before, last_request=REQ_HIGH, pending=True, done_at=T0)
-    assert fresh(st, rep, T0 + timedelta(seconds=after_s), rsc) is out
-    assert fresh(replace(st, in_flight=True, done_at=None), rep, T0 + timedelta(seconds=after_s), 2) is False
-
-
-@pytest.mark.parametrize("target, landed", [(M, MAN_LOW), (H, MAN_LOW), (T, MAN_LOW), (H, MAN_MED), (T, MAN_HIGH)])
-def test_issue_30_a_speed_landing_elsewhere_is_resent_then_auto_never_a_hold(target, landed):
-    """From Winix's dark-room Auto at sleep airflow, a speed command lands at Manual · Low (8 of 30 since Dec 4): not
-    applied, resent within the budget, then Auto once and the room left alone; never a person, never a hold."""
-    d = settled(AUTO_SLEEP, target)
-    d.rsc = 1  # Winix counts a fresh report after each command
-    assert d.tick(0).kind == "send"
-    a = d.report(30, landed)  # the first poll after the call: our mode, another speed; the fork verifies first
-    assert not a.not_applied and not a.person and d.st.cand is None and a.reason == "waiting"
-    assert d.report(60).reason == "fork_verify"  # two reports, but the fork's own resend comes first
-    a = d.report(90)  # FORK_VERIFY_S after the call: not applied, resent
-    assert a.not_applied and (a.kind, a.reason) == ("send", "not_applied") and d.st.hold_until is None
-    for s in range(120, 3800, 30):
-        d.report(s, AUTO_SLEEP if d.st.released else landed)
-    assert "hold_started" not in d.kinds() and not any(a.person for _, a in d.log)
-    sends = [(s, a) for s, a in d.log if a.kind == "send" and s < 3690]
-    assert [a.reason for _, a in sends] == ["two_reports"] + ["not_applied"] * 4 + ["budget"]
-    s_rel, rel = sends[-1]
-    assert [s for s, _ in sends] == [0, 90, 180, 270, 360, 450]  # one cycle per FORK_VERIFY_S
-    assert s_rel == 450 and rel.payload == REQ_AUTO and rel.refused == request_for(target, AUTO_SLEEP)
-    assert d.st.budget_until is None  # freed at 90 + 3600 s, and the target was sent again
-    assert [s for s, a in d.log if a.kind == "send"][6] == 3690
-
-
-def test_without_a_change_or_winix_counting_the_two_report_resend_still_applies():  # review answer 2
-    d = settled(MAN_LOW, M)  # already Manual · Low; Medium sent; nothing changes and nothing is counted
-    d.tick(0)
-    assert not d.report(30).not_applied
-    assert d.report(60).reason == "fork_verify"
-    a = d.report(90)
-    assert (a.kind, a.reason) == ("send", "resend")
-
-
-@pytest.mark.parametrize("rsc, judged", [(None, False), (0, False), (1, True), (2, True)])
-def test_reports_since_command_confirms_an_unchanged_report(rsc, judged):
-    d = settled(MAN_LOW, M)
-    d.tick(0)
-    a = d.report(int(FORK_VERIFY_S) + 5, rsc=rsc)  # after the fork's verify, unchanged
-    assert a.not_applied is judged and d.st.cand is None and d.st.hold_until is None
-
-
-def test_while_the_fork_verifies_a_mismatch_is_not_judged_nor_resent_then_is():  # beta.5
-    d = settled(AUTO_SLEEP, H)
-    d.rsc = 1
-    d.tick(0)
-    a = d.report(2, MAN_LOW)  # a fresh report 1.5-2 s after the send: counted, but the fork verifies first
-    assert not a.not_applied and d.st.cand is None and a.reason == "waiting"
-    assert d.report(62).reason == "fork_verify" and d.sends() == [(0, REQ_HIGH)]
-    a = d.report(int(FORK_VERIFY_S))
-    assert a.not_applied and (a.kind, a.reason) == ("send", "not_applied")
-
-
-def test_the_fork_verify_wait_is_only_for_speeds():  # Auto isn't verified by the fork: the usual resend
-    d = settled(MAN_MED, A)
-    d.tick(0)
-    d.report(30)
-    assert d.report(60).reason == "resend"
-
-
-def test_reports_during_our_call_are_never_judged_nor_a_person():
-    d = settled(AUTO_SLEEP, H)
-    st, a = step(d.st, H, False, _obs(AUTO_SLEEP, d.reported), ACTIVE, T0, defer=True)
-    st = mark_sent(st, a.payload, T0)  # the coordinator's call starts
-    assert st.in_flight and st.done_at is None
-    for s in (20, 50):  # mid-sequence Manual · Low, with the previous command's count
-        obs = FanObs(True, T0 + timedelta(seconds=s), True, "manual", "low", False, "poll", 2)
-        st, a = step(st, H, False, obs, ACTIVE, T0 + timedelta(seconds=s), defer=True, busy=True)
-        assert a.reason in ("waiting", "sending") and (a.not_applied, a.person, st.cand) == (False, False, None)
-    st = send_done(st, REQ_HIGH, True, T0 + timedelta(seconds=60))
-    assert not st.in_flight and st.done_at == T0 + timedelta(seconds=60)
-    later = T0 + timedelta(seconds=60 + FORK_VERIFY_S + 10)
-    obs = FanObs(True, later, True, "manual", "low", False, "poll", 1)
-    st, a = step(st, H, False, obs, ACTIVE, later, defer=True)
-    assert a.not_applied and st.not_applied and st.hold_until is None
-
-
 def test_a_failed_call_opens_no_verdict_window():
     st = send_done(mark_sent(settled(AUTO_SLEEP, H).st, REQ_HIGH, T0), REQ_HIGH, False, T0)
     assert st.done_at is None and not st.in_flight
-    assert not fresh(st, MAN_LOW, T0 + timedelta(seconds=30), 1)
+    assert not fresh(st, MAN_LOW, T0 + timedelta(seconds=30))
 
 
 def test_a_persons_change_through_home_assistant_after_our_send_is_still_a_person():
@@ -790,18 +727,6 @@ def test_when_auto_itself_wont_hold_the_release_stops_and_the_speed_stays_stoppe
     assert d.st.release_tries == RELEASE_TRIES and d.st.budget_key == "manual:medium" and d.log[-1][1].reason == "budget"
 
 
-def test_not_applied_is_reported_once_per_incident_not_per_poll():  # review: counters
-    d = settled(AUTO_SLEEP, H)
-    d.rsc = 1
-    d.tick(0)
-    assert not d.report(30, MAN_LOW).not_applied  # the fork verifies first
-    st = d.st
-    for i, s in enumerate((int(FORK_VERIFY_S) + 5, int(FORK_VERIFY_S) + 20)):  # busy: nothing resent in between
-        at = T0 + timedelta(seconds=s)
-        st, act = step(st, H, False, FanObs(True, at, True, "manual", "low", False, "poll", 1), ACTIVE, at, busy=True)
-        assert act.not_applied is (i == 0) and st.not_applied  # the same verdict, still standing: not counted again  # the same verdict, still standing: not counted again
-
-
 def test_shadow_unchanged_polls_of_a_purifier_already_elsewhere_are_no_verdict():  # review: false positives
     d = settled(MAN_MED, A, mode=SHADOW)
     d.legacy = (LegacyCmd("high", T0),)  # the legacy automation asks High; Medium keeps being reported
@@ -832,112 +757,225 @@ def test_the_new_state_round_trips_and_a_restart_ends_the_call():
     assert not back.in_flight and back.done_at == T0 and (back.budget_key, back.released, back.release_tries) == ("manual:high", True, 2) and not back.cand_ev
 
 
-def test_issue_30_with_reports_since_command_none_throughout():  # live fans read None until the fork's first command
-    d = settled(AUTO_SLEEP, H)  # d.rsc stays None
-    d.tick(0)
-    assert not d.report(30, MAN_LOW).not_applied and d.st.cand is None  # the fork verifies first
-    assert d.report(60).reason == "fork_verify"
-    a = d.report(90)
-    assert a.not_applied and d.st.cand is None  # by change and time alone (no count)
-    for s in range(120, 1800, 30):
-        d.report(s, AUTO_SLEEP if d.st.released else MAN_LOW)
-    reasons = [a.reason for _, a in d.log if a.kind == "send"]
-    assert reasons[0] == "two_reports" and reasons[1] == "not_applied" and reasons[-1] == "budget"
-    assert set(reasons[2:-1]) <= {"resend", "not_applied"} and "hold_started" not in d.kinds()
+# ---------- 0.10.0-beta.7: the fork's command state machine (Winix 2.0.3-bd.7; state-machine design §5) ----------
+def sent(fan: Report, target: Speed) -> Drive:
+    """A room that has just sent its target (call returned at T0): the next reports carry the fork's word."""
+    d = settled(fan, target)
+    assert d.tick(0).kind == "send" and d.st.send_id == "cmd1"
+    return d
 
 
-# ---------- beta.5: real overnight timings (home-assistant research/winix-traces, Room B,/07) ----------
-def _replay(target: Speed, start: str, done: str, reports: list[tuple[str, Report, int | None]]):
-    """Our send's call from `start` to `done` (the trace's first request and the end of its last), then the fan's
-    reports as Home Assistant got them (time, report, reports_since_command as the fixed fork counts it). Returns
-    [(seconds after the call returned, action)]."""
-    utc = lambda s: datetime.fromisoformat(s + "+00:00")  # noqa: E731
-    t0, t1 = utc(start), utc(done)
-    d = settled(AUTO_SLEEP, target)
-    st, a = step(d.st, target, False, _obs(AUTO_SLEEP, d.reported), ACTIVE, t0, defer=True)
-    assert a.kind == "send"
-    st = send_done(mark_sent(st, a.payload, t0), a.payload, True, t1)
-    out = []
-    for when, rep, rsc in reports:
-        at = utc(when)
-        st, a = step(st, target, False, FanObs(True, at, rep.on, rep.preset, rep.airflow, rep.plasmawave, "poll", rsc),
-                     ACTIVE, at, defer=True)
-        out.append(((at - t1).total_seconds(), a))
-        if a.kind == "send":
-            st = send_done(mark_sent(st, a.payload, at), a.payload, True, at + timedelta(seconds=1))
-    return out
+def test_the_removed_timers_are_gone():
+    import custom_components.air_control.executor as ex
+
+    for name in ("FORK_VERIFY_S", "URGENT_SILENT_S", "_fork_verifying", "_no_report_yet"):
+        assert not hasattr(ex, name)
+    assert ex.FORK_BUSY_MAX_S == 240 and "rsc" not in ExecState.__dataclass_fields__
 
 
-def test_real_failure_room_b_22_20_53_medium():
-    # the first report (made 0.5 s after the switch to Manual, while the speed request was in flight) says Manual ·
-    # Low; it reaches HA 31 s later. The fork (beta.3) verifies and resends first; if that fails too, Air control
-    # judges it not applied at the first report >= FORK_VERIFY_S after the call, and resends. Never a hold.
-    out = _replay(M, "2026-12-07T06:20:53.578", "2026-12-07T06:20:54.144", [
-        ("2026-12-07T06:20:54.240", AUTO_SLEEP, 0),  # a report from before the command, served again
-        ("2026-12-07T06:21:25.458", MAN_LOW, 1),
-        ("2026-12-07T06:21:56.876", MAN_LOW, 1),
-        ("2026-12-07T06:22:28.835", MAN_LOW, 1),
-        ("2026-12-07T06:23:00.442", MAN_LOW, 1),
-    ])
-    before = [a for s, a in out if s < FORK_VERIFY_S]
-    assert all(a.kind == "none" and not a.not_applied and not a.person for a in before)  # nobody but the fork resends
-    (first,) = [(s, a) for s, a in out if a.not_applied]
-    assert first[0] >= FORK_VERIFY_S and first[1].kind == "send" and first[1].payload == REQ_MED
-    assert not any(a.kind == "hold_started" for _, a in out)
+@pytest.mark.parametrize("state", ["sending", "verifying", "resending"])
+def test_while_the_fork_is_busy_with_our_command_nothing_is_judged_or_resent(state):
+    d = sent(AUTO_SLEEP, M)
+    d.cmd = (state, None, "cmd1")
+    reasons = [d.report(s, MAN_LOW).reason for s in range(30, 240, 30)]
+    assert set(reasons) <= {"waiting", "fork_busy"} and "fork_busy" in reasons
+    assert d.sends() == [(0, REQ_MED)] and d.st.cand is None and d.st.hold_until is None and not d.st.not_applied
 
 
-def test_real_failure_room_b_06_13_55_high():
-    out = _replay(H, "2026-12-07T14:13:55.288", "2026-12-07T14:13:55.745", [
-        ("2026-12-07T14:14:17.617", MAN_LOW, 1),  # the first report, 22 s after the send: Manual · Low
-        ("2026-12-07T14:14:48.535", MAN_LOW, 1),
-        ("2026-12-07T14:15:19.392", MAN_LOW, 1),  # 84 s: the fork may still be verifying
-        ("2026-12-07T14:15:50.526", MAN_LOW, 1),  # 115 s: not applied, resent
-    ])
-    assert [a.reason for _, a in out] == ["waiting", "spacing", "fork_verify", "not_applied"]
-    assert out[-1][1].not_applied and out[-1][1].payload == REQ_HIGH and not any(a.person for _, a in out)
+def test_before_the_fork_shows_our_id_nothing_is_judged():  # build review item 5: set_state writes no state
+    d = sent(AUTO_SLEEP, M)
+    d.cmd = ("settled", "sent", "plasmawave-cmd")  # the previous (another) command's state, until the next poll
+    assert d.report(5, MAN_LOW).reason == "waiting" and d.st.cand is None
+    assert d.report(65).reason == "fork_busy"  # two wrong reports, but no word from the fork on ours yet
 
 
-def test_a_fresh_report_1_5_s_after_the_send_confirms_it():  # overnight: first reports reached HA 1.5-32 s after
-    out = _replay(M, "2026-12-07T07:24:59.000", "2026-12-07T07:24:59.600", [
-        ("2026-12-07T07:25:00.500", MAN_MED, 1),
-        ("2026-12-07T07:25:31.000", MAN_MED, 1),
-    ])
-    assert [a.reason for _, a in out] == ["satisfied", "satisfied"] and not any(a.kind != "none" for _, a in out)
-    st = ExecState(mode=ACTIVE, before=AUTO_SLEEP, last_request=REQ_MED, pending=True, done_at=T0)
-    assert fresh(st, MAN_LOW, T0 + timedelta(seconds=1.5), 1) and fresh(st, MAN_LOW, T0 + timedelta(seconds=1.5), None)
+def test_a_busy_fork_is_believed_for_fork_busy_max_s_then_the_fallback():
+    d = sent(AUTO_SLEEP, M)
+    d.cmd = ("verifying", None, "cmd1")
+    acts = [(s, d.report(s, MAN_LOW)) for s in range(30, 330, 30)]
+    (first,) = [(s, a) for s, a in acts if a.kind == "send"][:1]
+    busy = [s for s, a in acts if a.reason == "fork_busy" and s < first[0]]
+    assert busy and max(busy) < FORK_BUSY_MAX_S <= first[0]
+    assert first[1].not_applied  # past the cap: the fallback (a change since the send) decides
 
 
-def test_fork_resent_at_59_s_air_control_waits_for_the_report_after_it():  # fork 2.0.3-bd.6-beta.3 figures
-    """Our Medium lands at Low; the fork's verify resends it 59 s after our call returned and reads 0 until a report
-    made after that resend arrives. Air control neither judges nor resends meanwhile; the report after the fork's
-    resend decides: Medium (applied: nothing more) or Low again (not applied: Air control resends)."""
-    assert FORK_VERIFY_S > 81  # the fork's worst case: its resend's request finished ~81 s after our call returned
-    for after, sends in ((MAN_MED, 1), (MAN_LOW, 2)):
-        d = settled(AUTO_SLEEP, M)
-        d.tick(0)
-        d.report(30, MAN_LOW, rsc=1)  # the first fresh report: Low (the fork checks it and resends at 59 s)
-        acts = [d.report(s, MAN_LOW, rsc=0) for s in (60, 90, 120, 150)]  # its resend in flight / not yet reported
-        assert all(a.kind == "none" and not a.not_applied and not a.person for a in acts)
-        assert [a.reason for a in acts][1:] == ["no_report"] * 3  # two reports and > FORK_VERIFY_S: still no resend
-        a = d.report(170, after, rsc=1)  # the purifier's report made after the fork's resend
-        assert len(d.sends()) == sends and (a.kind == "send") is (sends == 2) and a.not_applied is (sends == 2)
-        assert d.st.hold_until is None
+@pytest.mark.parametrize("outcome, report, verdict", [
+    ("confirmed", MAN_MED, "applied"),
+    ("not_applied", MAN_LOW, "not_applied"),  # the fork's own resend didn't help
+    ("changed", MAN_HIGH, "person"),  # a later wrong report: someone changed it
+    ("changed", AUTO_SLEEP, "not_applied"),  # ... but it is the state before our send: a dropped command
+    ("failed", AUTO_SLEEP, "failed"),
+])
+def test_the_forks_outcome_for_our_command(outcome, report, verdict):
+    d = sent(AUTO_SLEEP, M)
+    d.cmd = ("settled", outcome, "cmd1")
+    a = d.report(30, report)
+    if verdict == "applied":
+        assert a.reason == "satisfied" and not d.st.pending and d.st.own == "confirmed"
+    elif verdict == "not_applied":
+        assert a.not_applied and not a.person and d.st.hold_until is None
+        b = d.report(60)
+        assert (b.kind, b.reason, b.payload) == ("send", "not_applied", REQ_MED)  # resent under spacing, as today
+    elif verdict == "person":
+        assert (a.kind, a.reason, a.person) == ("hold_started", "person", True)
+        assert d.st.hold_until == T0 + timedelta(seconds=30 + HOLD)
+    else:  # failed: as a failed call: retried, the budget unused
+        assert d.st.failed and d.st.last_ok == ""
+        b = d.report(60)  # two reports: retried, as after a failed call
+        assert (b.kind, b.reason) == ("send", "resend") and d.st.resends == ()
 
 
-def test_a_silent_purifier_with_a_count_of_0_is_resent_after_the_verdict_window():
-    d = settled(MAN_LOW, M)  # already Low: Medium never reported, nothing new reported at all
-    d.tick(0)
-    reasons = [(s, d.report(s, rsc=0).reason) for s in range(30, 391, 30)]
-    assert ("no_report" in dict(reasons).values()) and [s for s, why in reasons if why == "resend"] == [int(VERDICT_WINDOW_S)]
-    assert len(d.sends()) == 2
+def test_after_confirmed_any_later_change_is_a_persons():
+    d = sent(AUTO_SLEEP, M)
+    d.report(30, MAN_MED)  # confirmed
+    assert d.report(60, MAN_LOW).reason == "checking"  # our mode at another speed, but after confirmation: a person
+    assert d.report(90).kind == "hold_started"
 
 
-@pytest.mark.parametrize("urgent, at_s", [(True, int(URGENT_SILENT_S)), (False, int(VERDICT_WINDOW_S))])
-def test_a_silent_purifier_an_alerts_turbo_is_resent_after_2_min_others_after_6(urgent, at_s):  # review of beta.5
-    assert FORK_VERIFY_S <= URGENT_SILENT_S < VERDICT_WINDOW_S  # the fork's own resend still comes first
-    d = settled(AUTO_SLEEP, T)  # an alert's Turbo; the purifier then says nothing new (the fork's count stays 0)
-    d.urgent = urgent
-    d.tick(0)
-    reasons = [(s, d.report(s, rsc=0).reason) for s in range(30, 391, 30)]
-    resends = [s for s, why in reasons if why == "resend"]
-    assert resends[0] == at_s and all(why in ("waiting", "fork_verify", "no_report") for s, why in reasons if s < at_s)
+def test_another_command_id_alone_is_not_a_person():  # e.g. a PlasmaWave-only command from the legacy automation
+    d = sent(AUTO_SLEEP, M)
+    d.report(30, MAN_MED)  # confirmed
+    d.cmd = ("settled", "sent", "someone-elses")
+    assert [d.report(s).reason for s in (60, 90, 120)] == ["satisfied"] * 3 and d.st.hold_until is None
+
+
+def test_after_a_restart_the_fork_says_nothing_a_change_since_the_send_and_the_verdict_window_decide():
+    d = sent(AUTO_SLEEP, M)
+    d.cmd = (None, None, None)  # the fork restarted: no command since
+    a = d.report(30, MAN_LOW)  # a change since our send: not applied
+    assert a.not_applied and d.st.fork_none
+    d2 = sent(MAN_LOW, M)  # the purifier was already at Low: no change to judge
+    d2.cmd = (None, None, None)
+    reasons = [(s, d2.report(s).reason) for s in range(30, 391, 30)]
+    assert "verdict_wait" in dict(reasons).values()
+    assert [s for s, why in reasons if why == "resend"] == [int(VERDICT_WINDOW_S)]
+
+
+def test_an_older_fork_sends_nothing_in_an_active_room():
+    d = settled(AUTO_LOW, M)
+    d.fork = False
+    assert [d.report(s).reason for s in (0, 30, 60)] == ["fork_required"] * 3 and d.sends() == []
+    s = settled(AUTO_LOW, M, mode=SHADOW)
+    s.fork = False
+    assert s.tick(0).kind == "send"  # shadow only records: unchanged
+
+
+def test_an_alert_still_goes_out_while_the_fork_verifies_another_speed():
+    d = sent(AUTO_SLEEP, M)
+    d.cmd = ("verifying", None, "cmd1")
+    d.report(30, MAN_LOW)
+    d.target = T  # an alert raises to Turbo: a new request, not a resend of ours
+    a = d.report(60, urgent=True)
+    assert (a.kind, a.payload) == ("send", REQ_TURBO)
+
+
+def test_the_fork_state_round_trips_and_survives_a_restart():
+    st = replace(sent(AUTO_SLEEP, M).st, own="busy", fork_none=False)
+    assert from_dict(to_dict(st)) == st and restarted(st).send_id == "cmd1"
+
+
+# ---------- beta.7, owner decisions (design §5, §9): a silent purifier, the hourly ceiling, the night turn-down hold ----------
+def test_a_silent_purifier_a_quick_resend_then_two_6_min_apart_outside_the_budget_then_one_note():  # review M2
+    d = sent(AUTO_SLEEP, M)
+    d.miss = "no_report"  # the purifier makes no report at all; the fork settles no_report and doesn't resend
+    acts = [(s, d.report(s)) for s in range(30, 1200, 30)]
+    sends = [(s, a.reason) for s, a in acts if a.kind == "send"]
+    assert sends == [(60, "no_report"), (420, "no_report"), (780, "no_report")]  # quick, then VERDICT_WINDOW_S apart
+    notes = [(s, a.note) for s, a in acts if a.note]
+    assert notes == [(840, "silent")] and d.st.silent and d.st.resends == ()  # outside the budget; one note
+    assert all(a.reason == "silent" and a.kind == "none" for s, a in acts if s > 840)
+
+
+def test_while_silent_an_alert_gets_through_once_per_6_min_and_a_probe_goes_out_hourly():  # review M1
+    d = sent(AUTO_SLEEP, M)
+    d.miss = "no_report"
+    for s in range(30, 900, 30):
+        d.report(s)
+    assert d.st.silent and d.st.sent_at == T0 + timedelta(seconds=780)
+    d.target, d.urgent = T, True  # an alert: Turbo
+    assert d.report(900).reason == "silent"  # 120 s since the last send: an alert gets through once per 6 min
+    a = d.report(1140)  # 360 s since the last send
+    assert (a.kind, a.payload) == ("send", REQ_TURBO) and d.st.silent
+    acts = [(s, d.report(s)) for s in range(1170, 1530, 30)]
+    assert [s for s, a in acts if a.kind == "send"] == [1500] and not any(a.note for _, a in acts)  # no second note
+    d.urgent, d.target = False, M  # the alert ends: one probe an hour after the last send
+    acts = [(s, d.report(s)) for s in range(1530, 5130, 30)]
+    assert [(s, a.reason) for s, a in acts if a.kind == "send"] == [(5100, "probe")]
+
+
+def test_the_silent_stop_ends_on_a_fresh_report_a_fork_outcome_or_a_restart():
+    def stopped() -> Drive:
+        d = sent(AUTO_SLEEP, M)
+        d.miss = "no_report"
+        for s in range(30, 900, 30):
+            d.report(s)
+        assert d.st.silent
+        return d
+
+    d = stopped()
+    d.report(900, MAN_LOW)  # it reports again (a change): the stop ends; that report is judged as it is
+    assert not d.st.silent and d.st.silent_resends == 0 and d.st.own == "reported"
+    d = stopped()
+    d.cmd = ("settled", "confirmed", d.st.send_id)  # a fork outcome for our command
+    d.report(900)
+    assert not d.st.silent
+    assert not restarted(stopped().st).silent  # a restart re-checks: the stop isn't kept
+
+
+
+def test_the_hourly_ceiling_stops_sends_but_not_alerts():
+    d = settled(AUTO_LOW, M)
+    d.st = replace(d.st, sends_hour=tuple(T0 - timedelta(minutes=50) + timedelta(seconds=i) for i in range(20)))
+    a = d.tick(0)
+    assert (a.kind, a.reason, a.note) == ("none", "ceiling", "ceiling") and d.st.ceiling_until is not None
+    b = d.report(30)
+    assert (b.reason, b.note) == ("ceiling", "")  # one note
+    d.target = T
+    assert d.report(60, urgent=True).kind == "send"  # an alert is exempt
+    d.urgent, d.target = False, M
+    a = d.report(int(timedelta(minutes=10, seconds=30).total_seconds()))  # the hour since the oldest is over
+    assert a.reason != "ceiling" and d.st.ceiling_until is None
+
+
+@pytest.mark.parametrize("night, to, held_until_night", [
+    (True, MAN_LOW, True), (True, OFF_MED, True), (True, r("sleep", "sleep", None), True),  # turn-downs at night
+    (True, MAN_TURBO, False),  # a turn-up: 30 min
+    (False, MAN_LOW, False),  # by day (or not a bedroom): 30 min
+])
+def test_a_persons_turn_down_in_a_bedroom_at_night_holds_until_the_night_ends(night, to, held_until_night):
+    d = settled(MAN_MED, M, REQ_MED)
+    end = T0 + timedelta(hours=9)  # 07:00 the next morning
+    d.night_until = end if night else None
+    d.report(0, to)
+    a = d.report(30)
+    assert a.kind == "hold_started"
+    assert d.st.hold_until == (end if held_until_night else T0 + timedelta(seconds=30 + HOLD))
+    if to != MAN_TURBO:
+        d.target, d.urgent = T, True  # a PM2.5 alert still overrides
+        assert d.report(60).kind == "send"
+
+
+def test_the_ceiling_notes_once_per_episode_not_on_a_rolling_window():  # review should-fix
+    d = settled(AUTO_LOW, M)
+    d.st = replace(d.st, sends_hour=tuple(T0 - timedelta(minutes=59) + timedelta(seconds=10 * i) for i in range(20)))
+    acts = [(s, d.report(s)) for s in range(0, 1200, 30)]
+    assert [s for s, a in acts if a.note == "ceiling"] == [0]  # one note, though the oldest age out every 10 s
+    until = T0 - timedelta(minutes=59) + timedelta(seconds=90) + timedelta(hours=1)  # half the ceiling aged out
+    assert all(a.reason == "ceiling" for s, a in acts if T0 + timedelta(seconds=s) < until)
+
+
+def test_a_night_hold_started_near_7_lasts_at_least_30_minutes():  # review should-fix
+    d = settled(MAN_MED, M, REQ_MED)
+    d.night_until = T0 + timedelta(minutes=10)  # 06:50: the night ends in 10 min
+    d.report(0, MAN_LOW)
+    assert d.report(30).kind == "hold_started" and d.st.hold_until == T0 + timedelta(seconds=30 + HOLD)
+
+
+@pytest.mark.parametrize("to, down", [
+    (r("auto", "low"), False), (r("auto", "sleep"), False),  # choosing Auto is never a turn-down
+    (MAN_LOW, True), (OFF_MED, True), (r("sleep", "sleep", None), True), (MAN_HIGH, False),
+])
+def test_choosing_auto_is_never_a_turn_down(to, down):
+    from custom_components.air_control.executor import turned_down
+
+    assert turned_down(to, M) is down

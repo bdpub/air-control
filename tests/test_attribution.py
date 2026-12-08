@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +19,7 @@ from custom_components.air_control import coordinator
 from custom_components.air_control.diagnostics import async_get_config_entry_diagnostics
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.util import dt as dt_util
-from tests.test_executor_glue import ALERT, AUTO, LR, MAN, PLAN
+from tests.test_executor_glue import ALERT, AUTO, FORK, LR, MAN, PLAN, _fan
 from tests.test_send import MED, Fake, _poll, _room, _setup
 
 MANIFEST = json.loads((Path(__file__).parent.parent / "custom_components/air_control/manifest.json").read_text())["version"]
@@ -34,8 +35,7 @@ def _custom(enable_custom_integrations):
 async def _report(hass, freezer, preset: str, airflow: str, source: str = "poll", rsc: int | None = 1, seconds: int = 30) -> None:
     """A poll of the purifier with the Winix fork's attributes (state_source, reports_since_command)."""
     freezer.tick(seconds)
-    hass.states.async_set(LR["fan"], "on", {"preset_mode": preset, "airflow": airflow, "state_source": source,
-                                            "reports_since_command": rsc})
+    _fan(hass, preset, airflow, state_source=source, reports_since_command=rsc)
     hass.states.async_set(LR["pm25"], hass.states.get(LR["pm25"]).state)
     async_fire_time_changed(hass)
     await hass.async_block_till_done(wait_background_tasks=True)
@@ -73,10 +73,10 @@ async def test_issue_30_in_an_active_room_resent_then_auto_never_a_hold(hass, fr
     assert fake.calls() == [{"entity_id": LR["fan"], **MED}]
     await _report(hass, freezer, MAN, "low")  # the firmware lands at Manual · Low: our mode, another speed
     room = _room(entry)
-    assert not room.exec.not_applied and room.exec.cand is None  # the Winix fork verifies and resends first (beta.5)
-    await _report(hass, freezer, MAN, "low")
-    assert len(fake.calls()) == 1 and _attrs(hass)["exec_reason"] == "fork_verify"
-    await _report(hass, freezer, MAN, "low")  # FORK_VERIFY_S after the call: not applied, resent
+    assert not room.exec.not_applied and room.exec.cand is None  # the fork verifies and resends first: fork_busy
+    assert room.exec.own == "busy"
+    await _report(hass, freezer, MAN, "low")  # the fork settles: not applied (its own resend didn't help); resent
+    assert room.exec_days["2026-12-04"]["not_applied"] == 1
     assert len(fake.calls()) == 2 and fake.calls()[1] == {"entity_id": LR["fan"], **MED} and room.exec_days["2026-12-04"]["not_applied"] == 1
     for _ in range(30):
         await _report(hass, freezer, AUTO if room.exec.released else MAN, "sleep" if room.exec.released else "low")
@@ -108,7 +108,8 @@ async def test_the_decision_ring_keeps_hours_skipping_repeats_with_the_report_an
     (sent,) = [e for e in ring if e["action"] == "sent"]
     cid = fake.rows("cmd")[0]["cid"]
     assert send["cid"] == cid and sent["cid"] == cid and send["reason"] == "two_reports" and send["target"] == "medium"
-    assert send["report"] == {"mode": "auto", "airflow": "sleep", "state_source": None, "reports_since_command": None}
+    assert send["report"] == {"mode": "auto", "airflow": "sleep", "state_source": None, "reports_since_command": None,
+                              "command_state": None, "command_outcome": None, "command_id": None}
     assert isinstance(send["at"], float)
     for _ in range(3):  # the verdict comes once the fork's own verify has had its chance
         await _report(hass, freezer, MAN, "low")
@@ -126,7 +127,7 @@ async def test_the_decision_ring_keeps_hours_skipping_repeats_with_the_report_an
         room.ring.append({"at": i})
     assert len(room.ring) == coordinator.RING == 300
     assert len(entry.runtime_data._data()["rooms"][LR["fan"]]["exec"]["ring"]) == coordinator.RING_KEEP  # persisted: 50
-    assert diag["verdict"] == {"fork_verify_s": 90.0, "window_s": 360.0}
+    assert diag["verdict"] == {"fork_busy_max_s": 240.0, "window_s": 360.0}
 
 
 # ---------- M6: start rows ----------
@@ -278,3 +279,96 @@ async def test_a_failed_auto_release_is_retried_and_noted_only_after_its_outcome
         assert "It's back on Winix Auto" in note["message"]
     else:
         assert "couldn't put it back on Winix Auto (Winix timeout)" in note["message"]
+
+
+# ---------- 0.10.0-beta.7: the Winix fork's command state machine is required, and read under our own id ----------
+async def test_an_older_winix_fork_raises_a_repair_and_sends_nothing(hass, freezer):
+    from homeassistant.helpers import issue_registry as ir
+
+    fake = Fake(hass)
+    await _setup(hass, freezer, fan=(AUTO, "sleep"))
+    for _ in range(3):  # a fork without command_state / command_outcome / command_id
+        freezer.tick(30)
+        hass.states.async_set(LR["fan"], "on", {"preset_mode": AUTO, "airflow": "sleep"})
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    issue = ir.async_get(hass).async_get_issue("air_control", "winix_fork_required")
+    assert issue is not None and issue.translation_placeholders == {"purifiers": LR["fan"]}
+    assert fake.calls() == [] and _attrs(hass)["exec_reason"] == "fork_required"
+    await _poll(hass, freezer, fan=(AUTO, "sleep"))  # the fork is updated: the attributes appear
+    assert ir.async_get(hass).async_get_issue("air_control", "winix_fork_required") is None
+
+
+async def test_the_forks_verdict_is_read_under_our_own_context_id(hass, freezer):
+    fake = Fake(hass)
+    entry = await _setup(hass, freezer, fan=(AUTO, "sleep"))
+    await _poll(hass, freezer, fan=(AUTO, "sleep"))
+    (cmd,) = fake.rows("cmd")
+    assert _room(entry).exec.send_id == cmd["cid"] == FORK.cmd[LR["fan"]][0]  # the fork's command_id is our send's
+    FORK.override = ("settled", "changed", cmd["cid"])  # a later wrong report: someone set High
+    await _report(hass, freezer, MAN, "high")
+    assert _attrs(hass)["hold_until"] is not None and len(fake.calls()) == 1
+
+
+async def test_a_changed_verdict_showing_the_state_before_our_send_is_a_dropped_command(hass, freezer):
+    fake = Fake(hass)
+    entry = await _setup(hass, freezer, fan=(AUTO, "sleep"))
+    await _poll(hass, freezer, fan=(AUTO, "sleep"))
+    FORK.override = ("settled", "changed", fake.rows("cmd")[0]["cid"])  # the routine report came late: still Auto · Sleep
+    await _report(hass, freezer, AUTO, "sleep")
+    await _report(hass, freezer, AUTO, "sleep")
+    assert _attrs(hass)["hold_until"] is None and _room(entry).exec_days["2026-12-04"]["not_applied"] == 1
+    assert len(fake.calls()) == 2  # not applied: resent
+
+
+# ---------- beta.7, owner decisions: a silent purifier's note, the hourly ceiling's note, the night window ----------
+async def test_a_silent_purifier_gets_a_quick_resend_two_more_then_one_note(hass, freezer):
+    fake = Fake(hass)
+    FORK.miss = "no_report"  # the purifier makes no report at all
+    entry = await _setup(hass, freezer, fan=(AUTO, "sleep"), options={"notify": "notify.mobile_app_phone"})
+    for _ in range(40):  # 20 min of polls showing the same old state
+        await _poll(hass, freezer, fan=(AUTO, "sleep"))
+    assert fake.calls() == [{"entity_id": LR["fan"], **MED}] * 4  # ours, a quick resend, then two more 6 min apart
+    (note,) = fake.notes
+    assert note["message"].startswith("Can't reach the Living Room purifier") and _attrs(hass)["exec_reason"] == "silent"
+    day = _room(entry).exec_days["2026-12-04"]
+    assert day["budget_hits"] == 0 and _room(entry).exec.resends == ()
+
+
+async def test_the_hourly_ceiling_notes_once(hass, freezer):
+    fake = Fake(hass)
+    entry = await _setup(hass, freezer, fan=(AUTO, "sleep"), options={"notify": "notify.mobile_app_phone"})
+    room = _room(entry)
+    now = dt_util.now()
+    room.exec = replace(room.exec, sends_hour=tuple(now - timedelta(minutes=30) for _ in range(20)))
+    for _ in range(4):
+        await _poll(hass, freezer, fan=(AUTO, "sleep"))
+    assert fake.calls() == [] and _attrs(hass)["exec_reason"] == "ceiling"
+    (note,) = fake.notes
+    assert "20 commands this hour" in note["message"]
+
+
+async def test_the_night_window_ends_at_7_for_bedrooms_only(hass, freezer):
+    Fake(hass)
+    entry = await _setup(hass, freezer, mode="shadow", pm=2)
+    coord, room = entry.runtime_data, _room(entry)
+    late = dt_util.as_local(dt_util.parse_datetime("2026-12-05T07:30:00+00:00"))  # 23:30 local
+    assert coord._night_until(room, late) is None  # not a bedroom
+    room.conf.bedroom = True
+    end = coord._night_until(room, late)
+    assert (end - late) == timedelta(hours=7, minutes=30) and (end.hour, end.minute) == (7, 0)
+    assert coord._night_until(room, late.replace(hour=12)) is None  # daytime
+
+
+async def test_the_fork_repair_is_removed_on_unload(hass, freezer):
+    from homeassistant.helpers import issue_registry as ir
+
+    Fake(hass)
+    entry = await _setup(hass, freezer, fan=(AUTO, "sleep"))
+    freezer.tick(30)
+    hass.states.async_set(LR["fan"], "on", {"preset_mode": AUTO, "airflow": "sleep"})  # an older fork
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert ir.async_get(hass).async_get_issue("air_control", "winix_fork_required") is not None
+    await hass.config_entries.async_unload(entry.entry_id)
+    assert ir.async_get(hass).async_get_issue("air_control", "winix_fork_required") is None

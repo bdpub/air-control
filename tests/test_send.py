@@ -19,7 +19,7 @@ from custom_components.air_control import coordinator
 from homeassistant.core import SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
-from tests.test_executor_glue import ALERT, AUTO, DOMAIN, LR, MAN, MODE, PLAN, _attrs, _fan
+from tests.test_executor_glue import ALERT, AUTO, DOMAIN, FORK, LR, MAN, MODE, PLAN, _attrs, _fan
 
 MED = {"mode": "manual", "airflow": "medium", "plasmawave": False}
 
@@ -40,10 +40,13 @@ class Fake:
         self.raise_call = self.raise_row = False
         self.on_cmd_row = None  # an async hook run when a cmd row is written
         self.contexts: list[tuple[str, str]] = []  # (what, the call's context id): "call" or a row's t
+        FORK.reset()
 
         async def set_state(call):
             self.events.append(("call", dict(call.data)))
             self.contexts.append(("call", call.context.id))
+            req = {k: v for k, v in call.data.items() if k != "entity_id"}
+            FORK.sent(call.data["entity_id"], call.context.id, req)  # the fork shows this command on the next polls
             if self.gate is not None:
                 await self.gate.wait()
             if self.raise_call:
@@ -352,11 +355,11 @@ async def test_active_rules_take_the_alert_sensor(hass, freezer):
 async def test_switched_off_rule_0b_is_left_to_the_executor_in_active_rooms(hass, freezer, mode, turned_on):
     fake = Fake(hass)
     entry = await _setup(hass, freezer, mode=mode, pm=2)
-    hass.states.async_set(LR["fan"], "off", {"preset_mode": AUTO, "airflow": "low"})
+    _fan(hass, AUTO, "low", state="off")
     await hass.async_block_till_done(wait_background_tasks=True)
     for _ in range(4):
         freezer.tick(30)
-        hass.states.async_set(LR["fan"], "off", {"preset_mode": AUTO, "airflow": "low"})
+        _fan(hass, AUTO, "low", state="off")
         async_fire_time_changed(hass)
         await hass.async_block_till_done(wait_background_tasks=True)
     assert any(p.get("why") == "fan_off" for p in fake.rows("plan")) is turned_on

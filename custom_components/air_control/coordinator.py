@@ -39,6 +39,7 @@ from homeassistant.helpers.event import (
     async_track_state_change_event, async_track_state_report_event, async_track_time_interval,
 )
 from homeassistant.helpers.start import async_at_started
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
@@ -55,11 +56,11 @@ from .entries import (
 )
 from .executor import (
     ACTIVE, MODES, SHADOW, Action, ExecState, FanObs, LegacyCmd, from_dict as exec_from_dict, legacy_from_row,
-    AIRFLOW, OFF, FALLBACK, RELEASE_TRIES, mark_sent, parse_preset, restarted, send_done, step as exec_step, to_dict as exec_to_dict,
+    AIRFLOW, OFF, FALLBACK, MAX_COMMANDS_PER_HOUR, RELEASE_TRIES, mark_sent, parse_preset, restarted, send_done, step as exec_step, to_dict as exec_to_dict,
 )
 from .levels import DEFAULT, Config
 from .model import Decision, Reason, RoomObs, RoomState, Snapshot, Speed
-from .rules import decide
+from .rules import decide, is_night
 from .stats import time_weighted_mean
 
 _LOGGER = logging.getLogger(__name__)
@@ -192,7 +193,8 @@ def decision_entry(now: datetime, target: Speed, fan: FanObs, act: Action, cid: 
     `person` when this report was judged so."""
     report = None
     if fan.available:
-        report = {"mode": fan.preset, "airflow": fan.airflow, "state_source": fan.source, "reports_since_command": fan.rsc}
+        report = {"mode": fan.preset, "airflow": fan.airflow, "state_source": fan.source, "reports_since_command": fan.rsc,
+                  "command_state": fan.cmd_state, "command_outcome": fan.cmd_outcome, "command_id": fan.cmd_id}
         if not fan.on:
             report["on"] = False
     e: dict[str, Any] = {"at": at_ms(now.timestamp()), "target": REQ[target], "report": report, "action": act.kind,
@@ -222,6 +224,10 @@ def alert_entity(pm25: str) -> str:
     return f"sensor.{monitor_slug(pm25)}_pm2_5_alert"
 
 
+def _text(v: Any) -> str | None:
+    return v if isinstance(v, str) and v else None
+
+
 def fan_obs(st: State | None) -> FanObs:
     """The purifier as the executor sees it (Winix fork: preset_mode carries PlasmaWave, `airflow` the speed,
     `state_source` poll | optimistic, `reports_since_command` None | 0 | 1 | 2; anything else counts as unknown)."""
@@ -239,6 +245,11 @@ def fan_obs(st: State | None) -> FanObs:
         plasmawave=plasma,
         source=source if isinstance(source, str) else None,
         rsc=rsc if isinstance(rsc, int) and not isinstance(rsc, bool) else None,
+        # the Winix fork's command state machine (2.0.3-bd.7+); an older fork has no such attributes
+        cmd_state=_text(st.attributes.get("command_state")),
+        cmd_outcome=_text(st.attributes.get("command_outcome")),
+        cmd_id=_text(st.attributes.get("command_id")),
+        fork_ok="command_state" in st.attributes,
     )
 
 
@@ -336,6 +347,7 @@ class AirControl:
         for room in self.rooms.values():  # the watchdog's sign of life exists from the start (see HEARTBEAT_EVERY)
             room.heartbeat = started
         self.versions: dict[str, str] = {}  # what the last start rows carried (see _version_check)
+        self.fork_missing: set[str] = set()  # purifiers whose Winix fork has no command state machine (a repair)
         self.stamped_at: datetime | None = None
 
     # ---------- lifecycle ----------
@@ -446,6 +458,7 @@ class AirControl:
         for u in self._unsubs:
             u()
         self._unsubs.clear()
+        ir.async_delete_issue(self.hass, "air_control", "winix_fork_required")  # raised again on the next start if needed
 
     # ---------- triggers ----------
     @staticmethod
@@ -508,6 +521,28 @@ class AirControl:
                     self.versions, self.stamped_at = versions, now
         except Exception:  # noqa: BLE001 - versions are a record, never a reason to stop
             _LOGGER.exception("Air control: reading versions failed")
+
+    @callback
+    def _check_fork(self, room: Room, fan: FanObs) -> None:
+        """The Winix fork's command state machine is required (owner, 2026-12-07; no path for older forks): a purifier
+        without its attributes gets a repair, and its room sends nothing while active (executor: `fork_required`)."""
+        if not fan.available:
+            return
+        old = set(self.fork_missing)
+        if fan.fork_ok:
+            self.fork_missing.discard(room.conf.fan)
+        else:
+            self.fork_missing.add(room.conf.fan)
+        if self.fork_missing == old:
+            return
+        if self.fork_missing:
+            ir.async_create_issue(
+                self.hass, "air_control", "winix_fork_required", is_fixable=False, severity=ir.IssueSeverity.ERROR,
+                translation_key="winix_fork_required",
+                translation_placeholders={"purifiers": ", ".join(sorted(self.fork_missing))},
+            )
+        else:
+            ir.async_delete_issue(self.hass, "air_control", "winix_fork_required")
 
     async def read_versions(self) -> dict[str, str]:
         """Home Assistant's own version; Air control's and the Winix fork's from their manifests (as loaded: the running
@@ -699,9 +734,11 @@ class AirControl:
         sends = mode == ACTIVE and EXECUTOR_SENDS
         try:
             fan = fan_obs(self.hass.states.get(room.conf.fan))
+            self._check_fork(room, fan)
             room.legacy = [c for c in room.legacy if abs(now - c.at) <= LEGACY_KEEP]
             room.exec, act = exec_step(
-                room.exec, room.state.speed, urgent, fan, mode, now, legacy=tuple(room.legacy), defer=sends, busy=room.sending
+                room.exec, room.state.speed, urgent, fan, mode, now, legacy=tuple(room.legacy), defer=sends, busy=room.sending,
+                night_until=self._night_until(room, now),
             )
             ctx: Context | None = None
             if sends and act.kind == "send" and act.payload is not None:
@@ -719,6 +756,8 @@ class AirControl:
             self._exec_record(room, act, now, fan, ctx.id if ctx else None)
             if sends and act.kind == "budget_hit" and act.refused is not None:
                 self._note_budget(room, act.refused)
+            if sends and act.note:
+                self.hass.async_create_task(self._notify_note(room, act.note, urgent, act.until))
         except Exception:  # noqa: BLE001 - never let it stop the plans
             _LOGGER.exception("Air control: the executor failed for %s", room.conf.name)
 
@@ -820,7 +859,7 @@ class AirControl:
                         dropped = "held"
                     else:
                         dropped = None
-                        room.exec = mark_sent(room.exec, req, now, urgent=urgent)
+                        room.exec = mark_sent(room.exec, req, now, urgent=urgent, cid=ctx.id)
                         marked = True
                         # started under the lock: it runs before any step waiting for the lock
                         call = self.hass.async_create_background_task(
@@ -871,6 +910,33 @@ class AirControl:
         if r.get("ok"):
             return True, None
         return False, str(r.get("error") or "not_ok")
+
+    def _night_until(self, room: Room, now: datetime) -> datetime | None:
+        """A bedroom during the night window: when it ends (a person's turn-down holds until then)."""
+        if not room.conf.bedroom or not is_night(now, self.cfg):
+            return None
+        end = now.replace(hour=self.cfg.night[1].hour, minute=self.cfg.night[1].minute, second=0, microsecond=0)
+        return end if end > now else end + timedelta(days=1)
+
+    async def _notify_note(self, room: Room, note: str, urgent: bool, until: datetime | None) -> None:
+        """One note (Configure → Notifications), passive; time-sensitive while an alert is on. silent: the purifier
+        can't be reached (Air control has stopped sending to it until it reports again); ceiling: the hourly ceiling."""
+        target = self.entry.options.get("notify") or ""
+        if not target.startswith("notify."):
+            return
+        if note == "silent":
+            msg = (f"Can't reach the {room.conf.name} purifier: it hasn't reported since Air control's commands. "
+                   "Air control stops sending to it until it reports again.")
+        else:
+            msg = (f"Air control has sent the {room.conf.name} purifier {MAX_COMMANDS_PER_HOUR} commands this hour. "
+                   "It stops (alerts excepted) until the hour is over.")
+        data: dict[str, Any] = {"title": "Air control", "message": msg}
+        if target.startswith("notify.mobile_app_"):
+            data["data"] = {"push": {"interruption-level": "time-sensitive" if urgent else "passive"}}
+        try:
+            await self.hass.services.async_call("notify", target.split(".", 1)[1], data, blocking=True)
+        except Exception as err:  # noqa: BLE001 - a notification must never affect the purifier
+            _LOGGER.warning("Air control: the %s note for %s failed: %s", note, room.conf.name, err)
 
     @callback
     def _note_budget(self, room: Room, req: dict[str, Any], released: bool | None = None) -> None:

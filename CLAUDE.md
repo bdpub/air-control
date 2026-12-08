@@ -17,10 +17,13 @@ Enforced by the personal-data guard: `.githooks/` pre-commit and pre-push (once 
 - 0.10.0-beta.4 (home-assistant docs/attribution-and-versions.md, "As revised", step 2): our mode at another speed
   after our send is "not applied" (resent; on a budget stop Winix's Auto stands in for that speed only), never a person's hold; one `Context()` per
   send (`cid` on the cmd row = the winix.set_state call's context); start rows with every version; the decision ring
-  in diagnostics. 0.10.0-beta.5: fresh = `reports_since_command` ≥ 1 (fork 2.0.3-bd.6-beta.3 counts from the request's
-  start; change-after-the-call only for `None`); nothing judged or resent for a speed until `FORK_VERIFY_S` (90 s, above the
-  fork's worst case of ~81 s), then a count of 0 (a fork resend in flight) holds speed resends (`no_report`) until a
-  report made after it, or 6 min (2 min for an alert's speed, `URGENT_SILENT_S`).
+  in diagnostics. 0.10.0-beta.7: the verdict is the Winix fork's (2.0.3-bd.7 command state machine), read only under
+  our own `command_id`: busy = `fork_busy` (≤ `FORK_BUSY_MAX_S`), confirmed / not_applied / no_report / changed
+  (person, unless it's the pre-send state) / failed; no attributes = a repair and no sends (no path for older forks).
+  The beta.5 timers (`FORK_VERIFY_S`, `URGENT_SILENT_S`, the count) are gone. Owner decisions in beta.7: after the
+  fork's `no_report`, a quick resend and two more 6 min apart outside the budget, then one "Can't reach" note and a
+  stop (`silent`; alerts through once per 6 min, an hourly probe; a report, a fork outcome or a restart ends it); `MAX_COMMANDS_PER_HOUR` 20 per room, alerts exempt (`ceiling`, one note); a person's
+  turn-down in a bedroom at night holds until 07:00; no VOC bursts in bedrooms at night (#37).
 - The plan sensor's `heartbeat` (0.10.0-beta.2) is what the watchdog automation (home-assistant
   `tools/air-watchdog.ts`) watches: keep it stamped only at the end of a completed room step.
 - Don't change what gets logged, or how, without talking it through with the owner first.

@@ -22,16 +22,26 @@ Design: home-assistant docs/air-control-executor-v4.md (v4.1 with the v4.2 amend
 - **Not applied** (0.10.0-beta.4; home-assistant docs/attribution-and-versions.md, "As revised", M4/M5): after our
   send, a report showing **our mode at another speed** (we asked Manual · Medium, it says Manual · Low) without
   evidence of a person (`state_source: optimistic` = a fan action through Home Assistant or Apple Home; our
-  `winix.set_state` writes no state) is **never a person's change**: no hold, ever. It is *not applied* once it is a
-  fresh report and the Winix fork has had its own chance: a fresh report is one received after our call returned and
-  counted by Winix (`reports_since_command` >= 1; the fork counts from the last request's start since
-  2.0.3-bd.6-beta.3); with `None` (after a restart or a fork rollback: no count) a change since the send is one (Winix
-  reports only on change; set_state writes no state). Overnight first reports reached Home Assistant 1.5–32 s after
-  the send, so there is no fixed margin (0.10.0-beta.5). The fork verifies the speed and resends it once itself, so
-  nothing is judged, and the same speed isn't resent, until `FORK_VERIFY_S` after our call returned. Until then a
-  mismatch is simply not judged. Not applied -> resent (one report suffices; spacing and "a report >= 60 s after
-  the send" still apply) within the budget. This holds for `VERDICT_WINDOW_S` after the call returned; later, the
-  usual rule (two reports) decides. "Two reports" stays for a person's change and for baselines.
+  `winix.set_state` writes no state) is **never a person's change by itself**.
+- **The fork's verdict** (0.10.0-beta.7; Winix fork 2.0.3-bd.7, home-assistant docs/winix-command-state-machine.md
+  §5): the fork verifies our command itself (and resends it once) and says so on the fan: `command_state` (sending |
+  verifying | resending | settled), `command_outcome` and `command_id`. Only a state carrying **our own** command_id
+  (the context id of our last send) is read:
+  - busy (sending, verifying, resending), or not yet showing our id: nothing judged or resent (`fork_busy`), for at most
+    `FORK_BUSY_MAX_S` after our call returned;
+  - `confirmed`: applied; pending ends, and any later change is judged by the person rule;
+  - `not_applied` / `no_report`: not applied after the fork's own resend: resent (one report suffices; spacing,
+    "a report >= 60 s after the send", the budget and its stand-in Auto apply);
+  - `changed`: a person's change, a 30-minute hold at once; unless it shows the state before our send (a dropped
+    command that made no report: the purifier's next routine one came late): not applied;
+  - `failed`: as a failed call (retried, not counted in the budget).
+  With no attributes (`None`: the fork restarted) or a busy state past `FORK_BUSY_MAX_S`: a change since the send
+  (seen after our call returned) is the verdict, and with no change our request is resent only after
+  `VERDICT_WINDOW_S` (`verdict_wait`). Another command_id alone (e.g. a PlasmaWave-only command) is not a person: a
+  person's change needs a changed mode or speed (two reports, as below). An older fork (no `command_state` attribute)
+  sends nothing in an active room (`fork_required`; the coordinator raises a repair).
+  Our mode at another speed is judged this way for `VERDICT_WINDOW_S` after our call returned; later, the usual rule
+  (two reports) decides. "Two reports" stays for a person's change and for baselines.
 - **Budget:** at most 4 resends of the same request an hour (ordinary ladder steps don't count, nor the first send
   after a person's change). When a speed's resend is refused, the stop blocks **only that request** until the hour
   since the oldest of those resends is over (owner, 2026-12-06, review M1): while the rules still want it, the room
@@ -80,23 +90,28 @@ class ExecConfig:
 
 EXEC = ExecConfig()
 
-# The Winix fork (2.0.3-bd.6-beta.3) verifies a speed itself: the first fresh report reaching Home Assistant within
-# VERIFY_WINDOW_S = 60 s of the last request's start is checked, and a mismatch is resent once. Its resend goes out
-# within 60 s of our call returning; with a 500/503 retry its request has finished at worst ~81 s after our call
-# returned (the fork's figures, 2026-12-07; the ~2 s wait after leaving Auto/Sleep is inside the call). Until this long
-# after our call returned, a mismatch is not judged and the same speed isn't resent, so the fork and Air control never
-# both resend. After it, only a report made after the fork's resend counts: the fork shows reports_since_command 0 from
-# the moment it decides to resend until such a report arrives (see `fresh` and the `no_report` wait).
-FORK_VERIFY_S = 90.0
+# The Winix fork (2.0.3-bd.7) settles every command within about 195 s (two verify windows of 60 s, each with its
+# poll, plus the resend); a busy state, or no state with our own command_id, is believed this long after our call
+# returned: 2 x (VERIFY_WINDOW_S + one poll) + 60 (docs/winix-command-state-machine.md §3). Past it: the fallback.
+FORK_BUSY_MAX_S = 240.0
+FORK_BUSY = ("sending", "verifying", "resending")
+SETTLED = "settled"
+OUTCOMES = ("sent", "confirmed", "changed", "not_applied", "no_report", "failed")
 # How long after our call returned "our mode at another speed" is judged "not applied" rather than a person's change:
 # Winix's cloud has reported a command's effect up to ~6 min late (Dec 2-3: max 368 s); the card pairs a command with
 # its result within the same 6 min.
 VERDICT_WINDOW_S = 360.0
-# A purifier that stays silent (the fork's count stays 0, nothing reported after its last request): a speed is resent
-# after VERDICT_WINDOW_S, but an alert's (urgent) speed after this (review of beta.5: 6 min is too long for Turbo; it
-# was 1-2 min in beta.4). Still after FORK_VERIFY_S, so the fork's own resend always comes first.
-URGENT_SILENT_S = 120.0
 OPTIMISTIC = "optimistic"  # the fork's state_source after a fan action through Home Assistant (a person, Apple Home)
+# A purifier that can't be reached (owner, 2026-12-07; state-machine design §5, §9; beta.7 review M1/M2): the fork
+# doesn't resend on `no_report`, so Air control does, outside the budget: one quick resend (as soon as spacing and a
+# report >= 60 s after the send allow), then two more VERDICT_WINDOW_S apart; then it stops with one note. While stopped
+# an alert still goes through, at most once per VERDICT_WINDOW_S, and one probe goes out an hour so the stop can end by
+# itself; any fresh report or a fork outcome ends it, and a restart re-checks (the stop isn't kept).
+SILENT_RESENDS = 3
+PROBE_S = 3600.0
+# A ceiling on all of Air control's commands to one purifier in an hour (design §3); alerts are exempt (owner,
+# 2026-12-06: a stop never blocks an alert). Reaching it stops the room's sends for the rest of the hour, with one note.
+MAX_COMMANDS_PER_HOUR = 20
 RELEASE_TRIES = 3  # failed calls of the Auto release before it, too, waits for the budget to free (review M2)
 
 
@@ -113,7 +128,8 @@ class Report:
 @dataclass(frozen=True)
 class FanObs:
     """The purifier as observed at this step. `reported_at` is the fan entity's `last_reported`; `source` and `rsc` the
-    Winix fork's `state_source` (poll | optimistic) and `reports_since_command` (None | 0 | 1 | 2)."""
+    Winix fork's `state_source` (poll | optimistic) and `reports_since_command` (kept for diagnostics); `cmd_state`,
+    `cmd_outcome`, `cmd_id` its command state machine (2.0.3-bd.7); `fork_ok`: the fan has those attributes."""
 
     available: bool
     reported_at: datetime | None = None
@@ -123,6 +139,10 @@ class FanObs:
     plasmawave: bool | None = None
     source: str | None = None
     rsc: int | None = None
+    cmd_state: str | None = None
+    cmd_outcome: str | None = None
+    cmd_id: str | None = None
+    fork_ok: bool = True
 
     def report(self) -> Report:
         return Report(self.on, self.preset, self.airflow, self.plasmawave)
@@ -168,7 +188,13 @@ class ExecState:
     done_at: datetime | None = None  # when our last call returned ok: the verdict window starts here
     not_applied: bool = False  # a fresh report showed our mode at another speed (cleared by a match or a new send)
     cand_ev: bool = False  # the change in `cand` came with evidence of a person (state_source: optimistic)
-    rsc: int | None = None  # the last report's reports_since_command (None: no count, e.g. after a restart)
+    send_id: str | None = None  # the context id of our last send (the fork's command_id for it)
+    own: str = ""  # what the fork has said about it: "" (nothing yet) | "busy" | an outcome
+    fork_none: bool = False  # after our send the fork showed no command state (it restarted): the fallback
+    silent_resends: int = 0  # Air control's resends after the fork's no_report (SILENT_RESENDS at most)
+    silent: bool = False  # stopped: the purifier can't be reached; nothing is sent until it reports again
+    sends_hour: tuple[datetime, ...] = ()  # our commands in the last hour (MAX_COMMANDS_PER_HOUR)
+    ceiling_until: datetime | None = None  # the hourly ceiling was reached: no sends but alerts until then
 
 
 @dataclass(frozen=True)
@@ -214,6 +240,7 @@ class Action:
     report: bool = False
     not_applied: bool = False
     refused: dict[str, Any] | None = None
+    note: str = ""  # a one-time note to send now: silent (can't reach the purifier) | ceiling (the hourly ceiling)
 
 
 def satisfied(target: Speed, r: Report) -> bool:
@@ -305,7 +332,7 @@ def _forget_reports(st: ExecState) -> ExecState:
 def restarted(st: ExecState) -> ExecState:
     """After Air control starts: the hold, the last request, the budget and the verdict window are kept; no call is in
     flight any more; the next new report is a baseline, and two reports are needed before acting."""
-    return replace(_forget_reports(st), in_flight=False)
+    return replace(_forget_reports(st), in_flight=False, silent=False, silent_resends=0)  # a stop is re-checked
 
 
 SPEEDS = ("low", "medium", "high", "turbo")
@@ -326,30 +353,34 @@ def _in_window(st: ExecState, at: datetime) -> bool:
     return st.done_at is not None and timedelta(0) <= at - st.done_at <= timedelta(seconds=VERDICT_WINDOW_S)
 
 
-def fresh(st: ExecState, r: Report, at: datetime, rsc: int | None) -> bool:
-    """The purifier's answer to our send (M5, beta.5): received after our call returned and counted by Winix
-    (reports_since_command >= 1: a report made after the last request's start, fork 2.0.3-bd.6-beta.3+). 0 = no report
-    since the command yet (the old state, served again). With None (after a restart or a fork rollback: no count),
-    time and change: a change since the send, seen after the call returned (Winix reports only on change)."""
+def fresh(st: ExecState, r: Report, at: datetime) -> bool:
+    """The fallback's verdict (the fork said nothing about our send): a change since the send, seen after our call
+    returned (Winix reports only on change; set_state writes no state)."""
     if st.in_flight or st.done_at is None or at < st.done_at:
         return False
-    if rsc is not None:
-        return rsc >= 1
-    b = st.before
-    return b is None or (r.on, r.preset, r.airflow) != (b.on, b.preset, b.airflow)
+    return not _same(r, st.before)
 
 
-def _no_report_yet(st: ExecState, at: datetime, urgent: bool = False) -> bool:
-    wait = URGENT_SILENT_S if urgent else VERDICT_WINDOW_S
-    return st.done_at is not None and (at - st.done_at).total_seconds() < wait
+def _same(r: Report, b: Report | None) -> bool:
+    return b is not None and (r.on, r.preset, r.airflow) == (b.on, b.preset, b.airflow)
 
 
-def _fork_verifying(st: ExecState, at: datetime) -> bool:
-    """The Winix fork may still verify and resend our speed itself (FORK_VERIFY_S after our call returned)."""
+def _watching(st: ExecState) -> bool:
+    """Our last send was a whole target (a mode) and its call returned: the fork's verdict on it is wanted."""
+    return st.send_id is not None and st.done_at is not None and st.last_request is not None and "mode" in st.last_request
+
+
+def fork_busy(st: ExecState, at: datetime) -> bool:
+    """The fork is still on our command (or hasn't shown our command_id yet), within FORK_BUSY_MAX_S."""
     return (
-        st.last_request is not None and "airflow" in st.last_request and st.done_at is not None
-        and (at - st.done_at).total_seconds() < FORK_VERIFY_S
+        _watching(st) and st.own in ("", "busy") and not st.fork_none
+        and (at - st.done_at).total_seconds() < FORK_BUSY_MAX_S
     )
+
+
+def fallback(st: ExecState, at: datetime) -> bool:
+    """No verdict from the fork: it restarted (no attributes), or stayed busy past FORK_BUSY_MAX_S."""
+    return _watching(st) and st.own in ("", "busy") and not fork_busy(st, at)
 
 
 def _legacy_not_applied(r: Report, prev: Report | None, at: datetime, legacy: tuple[LegacyCmd, ...]) -> bool:
@@ -374,8 +405,37 @@ def _on_report(
     ours = _ours(st, r)
     if st.pending and st.last_request is not None and matches(st.last_request, r):
         st = replace(st, pending=False)
+    newly = ""  # an outcome the fork has just settled on for our send
+    if mode == ACTIVE and _watching(st) and at >= st.done_at and fan.fork_ok:
+        if fan.cmd_id is not None and fan.cmd_id == st.send_id:
+            if fan.cmd_state in FORK_BUSY and st.own in ("", "busy"):
+                st = replace(st, own="busy")
+            elif fan.cmd_state == SETTLED and fan.cmd_outcome in OUTCOMES and st.own != fan.cmd_outcome:
+                newly = fan.cmd_outcome
+                st = replace(st, own=newly)
+        elif fan.cmd_state is None and fan.cmd_id is None:  # no command since the fork started: it restarted
+            st = replace(st, fork_none=True)
+    reported_again = st.prev is not None and not _same(r, st.prev) or newly not in ("", "no_report")
+    if reported_again and (st.silent or st.silent_resends):  # the purifier reports again: the silent stop ends
+        st = replace(st, silent=False, silent_resends=0)
+    if reported_again and not newly and st.own == "no_report":
+        # a fresh report after the fork's no_report (design §5): it is judged as it is: satisfied, or a person's change
+        st = replace(st, own="reported")
+    if newly == "confirmed":
+        st = replace(st, pending=False)
+    elif newly == "failed":  # as a failed call: retried, and not counted in the budget
+        st = replace(st, failed=True, last_ok="")
+    if newly == "changed" and st.prev is not None:
+        recent = (*st.recent, r)[-2:]
+        common = dict(last_reported=at, prev=r, recent=recent, cand=None, cand_from=None, cand_at=None, cand_ev=False)
+        if _same(r, st.before):  # the state before our send: a dropped command, not a person
+            return replace(st, not_applied=True, **common), ("" if st.not_applied else "not_applied")
+        return replace(st, not_applied=False, **common), "person"  # by timing (the fork): a person's change
     evidence = fan.source == OPTIMISTIC  # a fan action through Home Assistant or Apple Home (ours writes no state)
-    ours_window = mode == ACTIVE and not evidence and _in_window(st, at) and mismatch(st.last_request, r)
+    ours_window = (
+        mode == ACTIVE and not evidence and st.own not in ("confirmed", "changed", "reported") and _in_window(st, at)
+        and mismatch(st.last_request, r)
+    )
     legacy_na = mode == SHADOW and not evidence and _legacy_not_applied(r, st.prev, at, legacy)
     cand, cand_from, cand_at, cand_ev = st.cand, st.cand_from, st.cand_at, st.cand_ev
     recent = (*st.recent, r)[-2:]
@@ -389,11 +449,20 @@ def _on_report(
         cand_ev = False
         if legacy_na:
             kind, recent = "legacy_not_applied", (r,)  # like a legacy change: no hold, no person; a baseline
-        elif fresh(st, r, at, fan.rsc) and not _fork_verifying(st, at):
-            # reported once per incident (the first fresh report), not on every poll that repeats it
+        elif st.own == "not_applied" or (fallback(st, at) and fresh(st, r, at)):
+            # not applied after the fork's own resend (or, without the fork's word, a change since the send); reported
+            # once per incident, not on every poll that repeats it
             kind, not_applied = ("" if st.not_applied else "not_applied"), True
         else:
             not_applied = st.not_applied  # still our mode at another speed: a verdict already reached stands
+    elif (
+        newly == "not_applied" and not evidence and not matches(st.last_request or {}, r)
+        and not (cand is not None and cand_ev)  # a change through Home Assistant seen first stays a person's
+    ):
+        # the fork's verdict on a report of another shape (Auto not taken, nothing reported at all): not applied
+        cand = cand_from = cand_at = None
+        cand_ev = False
+        kind, not_applied = ("" if st.not_applied else "not_applied"), True
     elif cand is not None and cand_from is not None:  # second report after a change that wasn't ours
         diff = set() if ours else changed(cand_from, r)
         if diff and mode == SHADOW and _by_legacy(r, cand_at, legacy):
@@ -404,8 +473,11 @@ def _on_report(
         cand_ev = False
     elif not ours and changed(st.prev, r):
         cand, cand_from, cand_at, cand_ev = r, st.prev, at, evidence
+    if not not_applied and not kind and cand is None and st.not_applied and st.last_request is not None \
+            and not matches(st.last_request, r):
+        not_applied = True  # the fork's verdict stands while the purifier still doesn't show our request
     return replace(st, last_reported=at, prev=r, recent=recent, cand=cand, cand_from=cand_from, cand_at=cand_at,
-                   cand_ev=cand_ev, not_applied=not_applied, rsc=fan.rsc), kind
+                   cand_ev=cand_ev, not_applied=not_applied), kind
 
 
 def step(
@@ -419,14 +491,19 @@ def step(
     legacy: tuple[LegacyCmd, ...] = (),
     defer: bool = False,
     busy: bool = False,
+    cid: str | None = None,
+    night_until: datetime | None = None,
 ) -> tuple[ExecState, Action]:
-    """One executor step. `defer`: a send is returned but not recorded in the state; the caller records it with
+    """One executor step. `cid`: the context id a send made at this step will carry (when not deferred; the
+    coordinator passes it to `mark_sent`). `defer`: a send is returned but not recorded in the state; the caller records it with
     `mark_sent` once it has re-checked the mode, right before the call (active rooms). `busy`: a send is in flight for
     this room: reports are still taken in, but nothing new is sent ("sending") until it is done.
     Reasons: Reasons: off | fallback (the mode) · unavailable · baseline (waiting for reports) ·
     checking (a change that isn't ours, waiting for the next report) · hold · satisfied · waiting (one unsatisfied
-    report) · spacing · fork_verify (a speed's resend waits for the Winix fork's own verify, FORK_VERIFY_S) · no_report
-    (a counting fork reports 0: a speed's resend waits for a report made after its last request) · budget ·
+    report) · spacing · fork_busy (the fork is still on our command, FORK_BUSY_MAX_S at most) · verdict_wait (no word
+    from the fork and no change: VERDICT_WINDOW_S) · fork_required (an older fork: no sends) · silent (the purifier
+    can't be reached: no sends until it reports; `note` "silent" once) · ceiling (MAX_COMMANDS_PER_HOUR; alerts exempt;
+    `note` "ceiling" once) · budget ·
     would_repeat (shadow: the same would-send again, not recorded) · legacy (shadow: the
     legacy automation moved the purifier; nothing recorded against that until the target changes); a send:
     two_reports · resend · not_applied (a resend after a fresh report showed our mode at another speed) · urgent
@@ -434,7 +511,7 @@ def step(
     budget stopped; the first carries that speed's request in `refused`); hold_started: person; budget_hit: budget (Auto or PlasmaWave off
     refused, as payload and `refused`); sending (busy). `legacy`: the legacy automation's cmd rows (shadow only)."""
     new = fan.available and fan.reported_at is not None and fan.reported_at != st.last_reported and mode not in (OFF, FALLBACK)
-    st, act = _step(st, target, urgent, fan, mode, now, cfg, legacy, (defer, busy))
+    st, act = _step(st, target, urgent, fan, mode, now, cfg, legacy, (defer, busy, cid, fan.fork_ok, urgent), night_until)
     return st, replace(act, report=new)
 
 
@@ -447,7 +524,8 @@ def _step(
     now: datetime,
     cfg: ExecConfig,
     legacy: tuple[LegacyCmd, ...],
-    how: tuple[bool, bool],
+    how: tuple[bool, bool, str | None, bool, bool],
+    night_until: datetime | None = None,
 ) -> tuple[ExecState, Action]:
     if mode != st.mode:  # entering active, leaving fallback, ...: a baseline from a clean state
         st = ExecState(mode=mode, last_reported=st.last_reported)
@@ -462,7 +540,10 @@ def _step(
     if st.budget_until is not None and now >= st.budget_until:
         st = replace(st, budget_key="", budget_until=None, released=False, release_tries=0)
     window = timedelta(seconds=cfg.budget_window_s)
-    st = replace(st, resends=tuple(x for x in st.resends if now - x[0] < window))
+    st = replace(st, resends=tuple(x for x in st.resends if now - x[0] < window),
+                 sends_hour=tuple(t for t in st.sends_hour if now - t < timedelta(hours=1)))
+    if st.ceiling_until is not None and now >= st.ceiling_until:
+        st = replace(st, ceiling_until=None)
 
     person = was_legacy = not_applied = False
     if fan.reported_at is not None and fan.reported_at != st.last_reported:
@@ -475,7 +556,11 @@ def _step(
             person = True
             st = replace(st, person_at=now)
             if not urgent:
+                # a bedroom's turn-down at night holds until the night ends (owner, 2026-12-07); otherwise 30 min
+                lower = st.prev is not None and turned_down(st.prev, target)
                 until = now + timedelta(seconds=cfg.hold_s)
+                if night_until is not None and lower:
+                    until = max(until, night_until)  # until 07:00, but never less than 30 min
                 st = replace(st, hold_until=until, pending=False)
                 return st, Action("hold_started", "person", until=until, person=True)
     st, act = _act(st, target, urgent, now, cfg, mode, person, hold_ended, how)
@@ -491,7 +576,7 @@ def _act(
     mode: str,
     person: bool,
     hold_ended: bool,
-    how: tuple[bool, bool],
+    how: tuple[bool, bool, str | None, bool, bool],
 ) -> tuple[ExecState, Action]:
     if st.cand is not None:
         return st, Action("none", "checking", person=person)
@@ -520,7 +605,7 @@ def _act(
             return st, Action("none", "budget", person=person)
         return _send(st, request_for(Speed.AUTO, cur), lambda r: not satisfied(Speed.AUTO, r), now, cfg, "budget", person, mode, how)
     why = "urgent" if st.hold_until is not None else "hold_ended" if hold_ended else "two_reports"
-    return _send(st, req, lambda r: not satisfied(target, r), now, cfg, why, person, mode, how, urgent)
+    return _send(st, req, lambda r: not satisfied(target, r), now, cfg, why, person, mode, how)
 
 
 def _send(
@@ -532,16 +617,34 @@ def _send(
     why: str,
     person: bool,
     mode: str,
-    how: tuple[bool, bool],
-    urgent: bool = False,
+    how: tuple[bool, bool, str | None, bool, bool],
 ) -> tuple[ExecState, Action]:
-    defer, busy = how
+    defer, busy, cid, fork_ok, urgent = how
     # not applied: one fresh report of our mode at another speed is enough (it is still the latest report)
     na = st.not_applied and bool(st.recent) and unsatisfied(st.recent[-1])
     if not na and (len(st.recent) < 2 or not all(unsatisfied(r) for r in st.recent)):
         return st, Action("none", "waiting", person=person)
     if busy:  # a send for this room is still in flight: wait for it, never stack a second one
         return st, Action("none", "sending", person=person)
+    if mode == ACTIVE and not fork_ok:  # an older Winix fork: no command state machine, so nothing is sent
+        return st, Action("none", "fork_required", person=person)
+    through = ""  # a send through the silent stop: "alert" (once per VERDICT_WINDOW_S) or "probe" (once an hour)
+    if mode == ACTIVE and st.silent:  # the purifier can't be reached
+        since = (now - st.sent_at).total_seconds() if st.sent_at is not None else float("inf")
+        if urgent and since >= VERDICT_WINDOW_S:
+            through = "alert"
+        elif since >= PROBE_S:
+            through = "probe"
+        else:
+            return st, Action("none", "silent", person=person)
+    if mode == ACTIVE and not urgent:  # the hourly ceiling; alerts are exempt
+        if st.ceiling_until is not None:
+            return st, Action("none", "ceiling", until=st.ceiling_until, person=person)
+        if len(st.sends_hour) >= MAX_COMMANDS_PER_HOUR:
+            # one episode, one note: stopped until half the ceiling has aged out of the hour
+            ordered = sorted(st.sends_hour)
+            until = ordered[len(ordered) - MAX_COMMANDS_PER_HOUR // 2 - 1] + timedelta(hours=1)
+            return replace(st, ceiling_until=until), Action("none", "ceiling", until=until, person=person, note="ceiling")
     if st.sent_at is not None and (now - st.sent_at).total_seconds() < cfg.spacing_s:
         return st, Action("none", "spacing", person=person)
     key = _key(req)
@@ -552,13 +655,26 @@ def _send(
         if st.unmet:
             return st, Action("none", "would_repeat", person=person)
         resend = False  # met since: a new would-send, not a resend (shadow leaves the budget unused)
-    if resend and "airflow" in req and _fork_verifying(st, now):  # the fork's own verify-and-resend comes first
-        return st, Action("none", "fork_verify", person=person)
-    if resend and "airflow" in req and not na and st.rsc == 0 and _no_report_yet(st, now, urgent):
-        # the counting fork says nothing has been reported since its last request (a resend of its own may be in
-        # flight): no resend on "two reports" alone until a report made after it, or VERDICT_WINDOW_S (an alert's:
-        # URGENT_SILENT_S) as a fallback
-        return st, Action("none", "no_report", person=person)
+    if resend and "mode" in req and not na and not st.failed and mode == ACTIVE:
+        if fork_busy(st, now):  # the fork is still verifying (or resending) our command: its verdict comes first
+            return st, Action("none", "fork_busy", person=person)
+        if fallback(st, now) and (now - st.done_at).total_seconds() < VERDICT_WINDOW_S:
+            return st, Action("none", "verdict_wait", person=person)  # no word from the fork and no change yet
+    if through:
+        reason = "probe" if through == "probe" else why
+        return _sent(st, req, Action("send", reason, payload=req, person=person), now, mode, defer, why == "urgent", cid)
+    silent = resend and mode == ACTIVE and st.own == "no_report"
+    if silent:
+        # the fork's no_report (it doesn't resend on it): one quick resend, then two more VERDICT_WINDOW_S apart, all
+        # outside the budget; then stop with one note (see SILENT_RESENDS)
+        if st.silent_resends >= SILENT_RESENDS:
+            return replace(st, silent=True), Action("none", "silent", person=person, note="" if st.silent else "silent")
+        if st.silent_resends == 0:  # the quick one: as soon as a report >= 60 s after the send could have shown it
+            if st.last_reported is None or (st.last_reported - st.sent_at).total_seconds() < cfg.spacing_s:
+                return st, Action("none", "spacing", person=person)
+        elif (now - st.done_at).total_seconds() < VERDICT_WINDOW_S:
+            return st, Action("none", "verdict_wait", person=person)
+        return _sent(st, req, Action("send", "no_report", payload=req, person=person), now, mode, defer, why == "urgent", cid)
     if resend:
         # the purifier must have had a report >= 60 s after the send to show it (not a step 2 s before that poll)
         if st.last_reported is None or st.sent_at is None or (st.last_reported - st.sent_at).total_seconds() < cfg.spacing_s:
@@ -577,20 +693,21 @@ def _send(
                 release = request_for(Speed.AUTO, st.recent[-1])
                 act = Action("send", "budget", payload=release, until=until, person=person, refused=req)
                 st = replace(st, budget_key=key, budget_until=until, released=True, release_tries=0)
-                return _sent(st, release, act, now, mode, defer, False)
+                return _sent(st, release, act, now, mode, defer, False, cid)
             act = Action("budget_hit", "budget", payload=req, until=until, person=person, refused=req)
             return replace(st, budget_key=key, budget_until=until), act
     reason = why if why == "budget" else ("not_applied" if na else "resend") if resend else why
     act = Action("send", reason, payload=req, person=person)
-    return _sent(st, req, act, now, mode, defer, why == "urgent")
+    return _sent(st, req, act, now, mode, defer, why == "urgent", cid)
 
 
 def _sent(
-    st: ExecState, req: dict[str, Any], act: Action, now: datetime, mode: str, defer: bool, urgent: bool
+    st: ExecState, req: dict[str, Any], act: Action, now: datetime, mode: str, defer: bool, urgent: bool,
+    cid: str | None = None,
 ) -> tuple[ExecState, Action]:
     if defer:  # the coordinator records it (mark_sent) right before its call
         return st, act
-    st = mark_sent(st, req, now, shadow=mode == SHADOW, urgent=urgent)
+    st = mark_sent(st, req, now, shadow=mode == SHADOW, urgent=urgent, cid=cid)
     return (st if mode == SHADOW else send_done(st, req, True, now)), act
 
 
@@ -603,25 +720,47 @@ def _resend(st: ExecState, key: str) -> bool:
     )
 
 
-def mark_sent(st: ExecState, req: dict[str, Any], now: datetime, shadow: bool = False, urgent: bool = False) -> ExecState:
+def turned_down(r: Report, target: Speed) -> bool:
+    """A change to less than the target: off, Sleep, or a lower speed (for an Auto target: Manual at Low or Sleep).
+    Choosing Auto is never a turn-down (Winix's Auto may run it at Low for the moment)."""
+    if not r.on or r.preset == SLEEP:
+        return True
+    if r.preset == AUTO:
+        return False
+    rank = _RANK.get(r.airflow or "", -1)
+    if target == Speed.AUTO:
+        return r.preset == MANUAL and rank <= _RANK["low"]
+    return rank < _RANK[AIRFLOW[target]]
+
+
+def mark_sent(
+    st: ExecState, req: dict[str, Any], now: datetime, shadow: bool = False, urgent: bool = False, cid: str | None = None
+) -> ExecState:
     """Record a send (in active rooms: under the room's lock, after the last mode check, right before the call): the
     last request, pending, the report before it. Two new reports are needed before judging (and sending) again. An
     urgent send (an alert through a person's hold) ends the hold: when the alert ends, the room returns to the rules'
     target instead of staying at our Turbo until the hold would have expired."""
     key = _key(req)
+    # a resend after the fork's no_report: outside the budget, and counted toward SILENT_RESENDS
+    silent = not shadow and st.own == "no_report" and st.last_request is not None and _key(st.last_request) == key
     return replace(
         st,
+        silent_resends=st.silent_resends + 1 if silent else 0,
+        sends_hour=st.sends_hour if shadow else (*st.sends_hour, now),
         last_request=req,
         sent_at=now,
         before=st.recent[-1] if st.recent else st.prev,
         pending=True,
         recent=(),
         unmet=True,
-        counting=_resend(st, key) and st.last_ok == key and not shadow,
+        counting=_resend(st, key) and st.last_ok == key and not shadow and not silent,
         hold_until=None if urgent else st.hold_until,
         in_flight=not shadow,
         done_at=None,
         not_applied=False,
+        send_id=cid,
+        own="",
+        fork_none=False,
     )
 
 
@@ -687,7 +826,13 @@ def to_dict(st: ExecState) -> dict[str, Any]:
         "done_at": _t(st.done_at),
         "not_applied": st.not_applied,
         "cand_ev": st.cand_ev,
-        "rsc": st.rsc,
+        "send_id": st.send_id,
+        "silent_resends": st.silent_resends,
+        "silent": st.silent,
+        "sends_hour": [_t(t) for t in st.sends_hour],
+        "ceiling_until": _t(st.ceiling_until),
+        "own": st.own,
+        "fork_none": st.fork_none,
     }
 
 
@@ -720,5 +865,11 @@ def from_dict(d: dict[str, Any]) -> ExecState:
         done_at=_p(d.get("done_at")),
         not_applied=bool(d.get("not_applied", False)),
         cand_ev=bool(d.get("cand_ev", False)),
-        rsc=d.get("rsc") if isinstance(d.get("rsc"), int) else None,
+        send_id=d.get("send_id"),
+        silent_resends=int(d.get("silent_resends", 0) or 0),
+        silent=bool(d.get("silent", False)),
+        sends_hour=tuple(datetime.fromisoformat(t) for t in d.get("sends_hour", [])),
+        ceiling_until=_p(d.get("ceiling_until")),
+        own=d.get("own", "") or "",
+        fork_none=bool(d.get("fork_none", False)),
     )

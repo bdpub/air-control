@@ -70,12 +70,15 @@ def test_chronic_drift_no_boost():
     assert all(s == A for _, s, _, _ in run)
 
 
-# 5. a burst on top of the drift at 03:00 -> Medium (never higher), released by decay or at 45 min, then advice
+# 5. a burst on top of the drift at 03:00: none in a bedroom at night (owner, 2026-12-07, #37); the same burst in a
+# living space -> Medium (never higher), released by decay or at 45 min, then advice
 def test_burst_on_drift_in_a_bedroom_at_night():
     start = at(3)
     hist = warm_history(300, start=start)
     mins = [{"voc": v} for v in [300, 340, 400, 460, 460]] + [{"voc": 440}] * 60
-    run = replay(mins, start=start, room={"is_bedroom": True}, history=hist)
+    bedroom = replay(mins, start=start, room={"is_bedroom": True}, history=hist)
+    assert first(bedroom, "voc_burst") is None and all(s == A for _, s, _, _ in bedroom)
+    run = replay(mins, start=start, history=warm_history(300, start=start))
     assert first(run, "voc_burst") is not None
     assert all(s <= M for _, s, _, _ in run)
     vent = first(run, "voc_vent")
@@ -131,13 +134,24 @@ def test_pm_wins_then_voc_holds_medium():
     assert first(run, "voc_clear") is not None  # and the step to Auto says the VOC cleared (not PM2.5 < 10)
 
 
-# 12. a bedroom at 01:00: 60 -> 180 nothing; 60 -> 260 Medium, never High
-def test_bedroom_night_stricter():
+# 12. a bedroom at 01:00: no VOC burst at all (owner, 2026-12-07, #37; was: stricter thresholds 200/120); PM2.5 still acts
+def test_no_voc_burst_in_a_bedroom_at_night_pm25_still_acts():
     start = at(1)
-    small = replay([{"voc": 180}] * 10, start=start, room={"is_bedroom": True}, history=warm_history(60, start=start))
-    assert all(s == A for _, s, _, _ in small)
-    big = replay([{"voc": 260}] * 10, start=start, room={"is_bedroom": True}, history=warm_history(60, start=start))
-    assert any(s == M for _, s, _, _ in big) and all(s <= M for _, s, _, _ in big)
+    big = replay([{"voc": 400}] * 10, start=start, room={"is_bedroom": True}, history=warm_history(60, start=start))
+    assert all(s == A for _, s, _, _ in big) and first(big, "voc_burst") is None
+    pm = replay([{"voc": 400, "pm": 30}] * 10, start=start, room={"is_bedroom": True}, history=warm_history(60, start=start))
+    assert any(s > A for _, s, _, _ in pm)  # PM2.5 rules still raise (capped at Medium at night)
+    day = replay([{"voc": 260}] * 10, start=at(14), room={"is_bedroom": True}, history=warm_history(60, start=at(14)))
+    assert first(day, "voc_burst") is not None  # by day a bedroom bursts like any room
+
+
+def test_a_burst_running_at_bedtime_ends():
+    start = at(21, 50)
+    mins = [{"voc": 300}] * 20
+    run = replay(mins, start=start, room={"is_bedroom": True}, history=warm_history(80, start=start))
+    on = first(run, "voc_burst")
+    off = first(run, "voc_clear")
+    assert on is not None and on < 10 and off is not None and off >= 10  # 22:00: it ends
 
 
 # 13. hazy day: a VOC-entered Medium returns to Auto regardless of the outdoor PM2.5 gate

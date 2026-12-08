@@ -14,6 +14,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry, async_
 import custom_components.air_control  # noqa: F401 - this repo's custom_components, not the test package's (run alone)
 from custom_components.air_control import coordinator
 from custom_components.air_control.diagnostics import async_get_config_entry_diagnostics
+from custom_components.air_control.executor import Report, matches, parse_preset
 from homeassistant.util import dt as dt_util
 
 DOMAIN = "air_control"
@@ -30,9 +31,50 @@ def _custom(enable_custom_integrations):
     yield
 
 
-def _fan(hass, preset: str = MAN, airflow: str = "medium", state: str = "on", fan: str = LR["fan"]) -> None:
-    """A poll of the purifier: the same values again is a report (a new last_reported), different ones a change."""
-    hass.states.async_set(fan, state, {"preset_mode": preset, "airflow": airflow})
+class ForkEmulation:
+    """The Winix fork's command state machine (2.0.3-bd.7), as each poll shows it on the fan: after a winix.set_state
+    (registered by tests.test_send.Fake), its command_id; confirmed when a report shows the request; a wrong first report
+    makes it resend (verifying), a wrong report after that settles not_applied. `override` = (state, outcome, id)."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.cmd: dict[str, tuple[str, dict]] = {}
+        self.seen: dict[str, int] = {}
+        self.final: dict[str, str] = {}
+        self.override: tuple | None = None
+        self.miss = "not_applied"  # the outcome when the purifier doesn't show the command (or "no_report")
+
+    def sent(self, fan: str, cid: str, req: dict) -> None:
+        self.cmd[fan] = (cid, req)
+
+    def attrs(self, fan: str, preset: str, airflow: str, state: str) -> dict:
+        if self.override is not None:
+            s, o, i = self.override
+            return {"command_state": s, "command_outcome": o, "command_id": i}
+        if fan not in self.cmd:
+            return {"command_state": None, "command_outcome": None, "command_id": None}
+        cid, req = self.cmd[fan]
+        if cid not in self.final:
+            p, plasma = parse_preset(preset)
+            if matches(req, Report(state == "on", p, airflow, plasma)):
+                self.final[cid] = "confirmed"
+            else:
+                self.seen[cid] = self.seen.get(cid, 0) + 1
+                if self.seen[cid] <= 1:
+                    return {"command_state": "verifying", "command_outcome": None, "command_id": cid}
+                self.final[cid] = self.miss
+        return {"command_state": "settled", "command_outcome": self.final[cid], "command_id": cid}
+
+
+FORK = ForkEmulation()
+
+
+def _fan(hass, preset: str = MAN, airflow: str = "medium", state: str = "on", fan: str = LR["fan"], **extra) -> None:
+    """A poll of the purifier: the same values again is a report (a new last_reported), different ones a change. Carries
+    the fork's command attributes (FORK)."""
+    hass.states.async_set(fan, state, {"preset_mode": preset, "airflow": airflow, **FORK.attrs(fan, preset, airflow, state), **extra})
 
 
 async def _setup(hass, rooms=(LR,)):
