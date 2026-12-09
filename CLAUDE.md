@@ -26,7 +26,8 @@ Enforced by the personal-data guard: `.githooks/` pre-commit and pre-push (once 
   turn-down in a bedroom at night holds until the night ends; no VOC bursts in bedrooms at night (#37). 0.10.0-beta.8:
   a bedroom's night is when it is dark by its purifier's light sensor during 19:00-09:00 (`dark_hours`; once started only morning light from 05:00, `morning_from`, ends it;
   `dark_night_hold_s` against flicker; the clock's 22:00-07:00 only without a reading); the PM2.5 night cap and outdoor gate keep the clock. In a dark bedroom only PM2.5 rules and alerts send
-  (`quiet`; back to Auto for a VOC burst's end or an offline sensor still goes out, retried once).
+  (`quiet`; back to Auto for a VOC burst's end or an offline sensor still goes out, retried once). 0.10.0-beta.9 (#47): an unavailable fan
+  (the fork's `connected: false`) is the silent stop at once (no note of its own; nothing sent; its first report ends it).
 - The plan sensor's `heartbeat` (0.10.0-beta.2) is what the watchdog automation (home-assistant
   `tools/air-watchdog.ts`) watches: keep it stamped only at the end of a completed room step.
 - Don't change what gets logged, or how, without talking it through with the owner first.

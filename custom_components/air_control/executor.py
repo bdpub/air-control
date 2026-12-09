@@ -208,6 +208,7 @@ class ExecState:
     sends_hour: tuple[datetime, ...] = ()  # our commands in the last hour (MAX_COMMANDS_PER_HOUR)
     ceiling_until: datetime | None = None  # the hourly ceiling was reached: no sends but alerts until then
     night_hold: bool = False  # the hold is a bedroom's night turn-down: it ends when the night ends (after hold_min)
+    unreachable: bool = False  # the fan was unavailable (connected: false, or failing polls): silent until it's back
     quiet_tries: int = 0  # back-to-Auto commands sent in a quiet bedroom for the current request (QUIET_AUTO_TRIES)
     hold_min: datetime | None = None  # ... but not before this (hold_s after it started)
 
@@ -347,7 +348,7 @@ def _forget_reports(st: ExecState) -> ExecState:
 def restarted(st: ExecState) -> ExecState:
     """After Air control starts: the hold, the last request, the budget and the verdict window are kept; no call is in
     flight any more; the next new report is a baseline, and two reports are needed before acting."""
-    return replace(_forget_reports(st), in_flight=False, silent=False, silent_resends=0)  # a stop is re-checked
+    return replace(_forget_reports(st), in_flight=False, silent=False, silent_resends=0, unreachable=False)  # re-checked
 
 
 SPEEDS = ("low", "medium", "high", "turbo")
@@ -551,7 +552,18 @@ def _step(
     if mode in (OFF, FALLBACK):
         return st, Action("none", mode)
     if not fan.available:  # nothing sent, nothing judged; the first report after it returns is a baseline
-        return _forget_reports(st), Action("none", "unavailable")
+        # unreachable (#47): the Winix fork makes the fan unavailable as soon as the cloud says `connected: false`
+        # (or its polls keep failing). In an active room that is the silent stop at once; nothing is sent meanwhile
+        # (Home Assistant refuses a call to an unavailable fan: an alert or a probe could only fail), and the purifier's
+        # first report when it's back ends it. No note of Air control's own (review of beta.9 M1: fans blip unavailable
+        # for under a minute several times a week): the offline-alerts automation (30 min, then "back online") is the
+        # only offline note
+        st = _forget_reports(st)
+        if mode == ACTIVE:
+            return replace(st, silent=True, unreachable=True), Action("none", "unavailable")
+        return st, Action("none", "unavailable")
+    if st.unreachable:  # back: it reports again, so the silent stop ends (this first report is a baseline)
+        st = replace(st, unreachable=False, silent=False, silent_resends=0)
 
     night_over = st.night_hold and not night and st.hold_min is not None and now >= st.hold_min
     hold_ended = st.hold_until is not None and (now >= st.hold_until or night_over)
@@ -877,6 +889,7 @@ def to_dict(st: ExecState) -> dict[str, Any]:
         "ceiling_until": _t(st.ceiling_until),
         "night_hold": st.night_hold,
         "quiet_tries": st.quiet_tries,
+        "unreachable": st.unreachable,
         "hold_min": _t(st.hold_min),
         "own": st.own,
         "fork_none": st.fork_none,
@@ -919,6 +932,7 @@ def from_dict(d: dict[str, Any]) -> ExecState:
         ceiling_until=_p(d.get("ceiling_until")),
         night_hold=bool(d.get("night_hold", False)),
         quiet_tries=int(d.get("quiet_tries", 0) or 0),
+        unreachable=bool(d.get("unreachable", False)),
         hold_min=_p(d.get("hold_min")),
         own=d.get("own", "") or "",
         fork_none=bool(d.get("fork_none", False)),

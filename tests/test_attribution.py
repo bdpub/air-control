@@ -392,3 +392,17 @@ async def test_the_rules_reason_and_the_bedroom_night_reach_the_executor(hass, f
     await _setup(hass, freezer, pm=20)
     assert seen["target_why"] == "raise" and seen["night"] is False
     assert _attrs(hass)["quiet"] is False
+
+
+async def test_an_unreachable_purifier_gets_nothing_sent_and_no_note_until_it_reports(hass, freezer):  # #47, review M1
+    fake = Fake(hass, ok=True)
+    await _setup(hass, freezer, fan=(AUTO, "sleep"), options={"notify": "notify.mobile_app_phone"})
+    for _ in range(6):  # 3 min: the cloud says connected: false, so the fork makes the fan unavailable
+        freezer.tick(30)
+        hass.states.async_set(LR["fan"], "unavailable", {})
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert fake.notes == [] and fake.calls() == []  # offline-alerts (30 min) is the only offline note
+    await _poll(hass, freezer, fan=(AUTO, "sleep"))  # back
+    await _poll(hass, freezer, fan=(AUTO, "sleep"))
+    assert len(fake.calls()) == 1 and fake.notes == []  # sending again

@@ -1066,3 +1066,30 @@ def test_the_turn_down_hold_continues_while_a_lamp_is_on_at_night():  # the exec
     d.report(0, MAN_LOW)
     d.report(30)
     assert all(d.report(s).reason == "hold" for s in range(3600, 3600 + 600, 60))  # a lamp: still night (floors)
+
+
+# ---------- 0.10.0-beta.9 (#47): an unreachable purifier (connected: false, or unavailable) is silent at once ----------
+def test_an_unavailable_purifier_is_silent_at_once_without_a_note_of_its_own():  # beta.9 review M1
+    d = settled(AUTO_LOW, M)
+    acts = [d.tick(s, available=False) for s in (0, 30, 60)]
+    assert [a.note for a in acts] == ["", "", ""] and all(a.reason == "unavailable" for a in acts)  # offline-alerts notes
+    assert d.st.silent and d.st.unreachable and d.sends() == []
+    d.urgent, d.target = True, T  # an alert: nothing can reach it (Home Assistant refuses a call to an unavailable fan)
+    assert d.tick(90).kind == "none"
+    d.urgent, d.target = False, M
+    a = d.report(120, AUTO_LOW, available=True)  # back: its first report ends the stop (a baseline)
+    assert not d.st.silent and not d.st.unreachable and a.reason == "waiting"
+    assert d.report(150).kind == "send"  # two reports: the target again
+
+
+def test_a_shadow_room_gets_no_note_for_an_unavailable_purifier():
+    d = settled(AUTO_LOW, M, mode=SHADOW)
+    assert d.tick(0, available=False).note == "" and not d.st.silent
+
+
+def test_an_unavailable_spell_during_a_silent_stop_adds_no_second_note():
+    d = sent(AUTO_SLEEP, M)
+    d.miss = "no_report"
+    notes = [a.note for a in (d.report(s) for s in range(30, 900, 30)) if a.note]
+    assert notes == ["silent"]
+    assert d.tick(900, available=False).note == ""  # already silent: one note per incident
