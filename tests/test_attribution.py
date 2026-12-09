@@ -348,16 +348,21 @@ async def test_the_hourly_ceiling_notes_once(hass, freezer):
     assert "20 commands this hour" in note["message"]
 
 
-async def test_the_night_window_ends_at_7_for_bedrooms_only(hass, freezer):
+async def test_a_bedrooms_night_is_dark_by_its_light_sensor_else_the_clock(hass, freezer):
     Fake(hass)
     entry = await _setup(hass, freezer, mode="shadow", pm=2)
     coord, room = entry.runtime_data, _room(entry)
-    late = dt_util.as_local(dt_util.parse_datetime("2026-12-05T07:30:00+00:00"))  # 23:30 local
-    assert coord._night_until(room, late) is None  # not a bedroom
+    evening = dt_util.as_local(dt_util.parse_datetime("2026-12-05T04:55:00+00:00"))  # 20:55 local
+    late = evening.replace(hour=23, minute=30)
+    assert not coord._bedroom_night(room, late)  # not a bedroom
     room.conf.bedroom = True
-    end = coord._night_until(room, late)
-    assert (end - late) == timedelta(hours=7, minutes=30) and (end.hour, end.minute) == (7, 0)
-    assert coord._night_until(room, late.replace(hour=12)) is None  # daytime
+    room.state = replace(room.state, dark_night=None)  # no light reading: the clock
+    assert not coord._bedroom_night(room, evening) and coord._bedroom_night(room, late)
+    room.state = replace(room.state, dark_night=True)  # dark at 20:55: night
+    assert coord._bedroom_night(room, evening)
+    assert not coord._bedroom_night(room, evening.replace(hour=14))  # dark at 14:00: day (night hours 19:00-09:00)
+    room.state = replace(room.state, dark_night=False)  # lit at 23:30: not night
+    assert not coord._bedroom_night(room, late)
 
 
 async def test_the_fork_repair_is_removed_on_unload(hass, freezer):
@@ -372,3 +377,18 @@ async def test_the_fork_repair_is_removed_on_unload(hass, freezer):
     assert ir.async_get(hass).async_get_issue("air_control", "winix_fork_required") is not None
     await hass.config_entries.async_unload(entry.entry_id)
     assert ir.async_get(hass).async_get_issue("air_control", "winix_fork_required") is None
+
+
+async def test_the_rules_reason_and_the_bedroom_night_reach_the_executor(hass, freezer, monkeypatch):
+    seen = {}
+    real = coordinator.exec_step
+
+    def spy(*a, **kw):
+        seen.update(kw)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(coordinator, "exec_step", spy)
+    Fake(hass)
+    await _setup(hass, freezer, pm=20)
+    assert seen["target_why"] == "raise" and seen["night"] is False
+    assert _attrs(hass)["quiet"] is False

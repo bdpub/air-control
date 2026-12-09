@@ -90,6 +90,9 @@ class PlanSensor(SensorEntity):
             "floor_end": r.state.floor_end or None,
             "voc_rule": r.conf.fan in self._coord.voc_rooms,
             "voc_dark_only": r.conf.fan in self._coord.voc_dark_rooms,
+            # a bedroom at night (dark by its light sensor, or 22:00-07:00 without a reading): only PM2.5 rules and alerts
+            # send there (owner, 2026-12-08); the legacy automation reads it too
+            "quiet": self._coord._bedroom_night(r, dt_util.now()),
             "voc_base": round(r.voc_samples and _base(r) or 0) or None,
             "voc_warming": bool(r.voc_warm_until and r.voc_warm_until > dt_util.now()),
             "advice": advice_of(r.state) or None,

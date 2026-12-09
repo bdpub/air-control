@@ -58,7 +58,8 @@ class Drive:
         self.seen: dict[str, int] = {}  # reports seen per command id (the emulation's)
         self.final: dict[str, str] = {}  # its settled outcome per command id
         self.miss = "not_applied"  # the emulated outcome of a command the purifier doesn't show (or "no_report")
-        self.night_until: datetime | None = None  # a bedroom at night: when the night ends (the coordinator's)
+        self.night = False  # a bedroom's night now (dark, or the clock's night without a light reading)
+        self.why = ""  # the rules' reason for the target (raise, step_down, voc_burst, voc_clear, ...)
 
     def _fork_view(self, f: Report) -> tuple[str | None, str | None, str | None]:
         if self.cmd is not None:
@@ -84,7 +85,7 @@ class Drive:
                       state, outcome, cid, self.fork) if self.available else FanObs(False))
         self.n += 1
         self.st, a = step(self.st, self.target, self.urgent, obs, self.mode, T0 + timedelta(seconds=s), legacy=self.legacy,
-                          cid=f"cmd{self.n}", night_until=self.night_until)
+                          cid=f"cmd{self.n}", night=self.night, target_why=self.why)
         self.log.append((s, a))
         return a
 
@@ -944,12 +945,16 @@ def test_the_hourly_ceiling_stops_sends_but_not_alerts():
 ])
 def test_a_persons_turn_down_in_a_bedroom_at_night_holds_until_the_night_ends(night, to, held_until_night):
     d = settled(MAN_MED, M, REQ_MED)
-    end = T0 + timedelta(hours=9)  # 07:00 the next morning
-    d.night_until = end if night else None
+    d.night = night
     d.report(0, to)
     a = d.report(30)
-    assert a.kind == "hold_started"
-    assert d.st.hold_until == (end if held_until_night else T0 + timedelta(seconds=30 + HOLD))
+    assert a.kind == "hold_started" and d.st.night_hold is held_until_night
+    if held_until_night:  # still held hours later while the room is dark; ends once it is light again
+        assert d.report(3 * 3600).reason == "hold"
+        d.night = False
+        assert d.report(3 * 3600 + 30).reason != "hold" and d.st.hold_until is None
+        return
+    assert d.st.hold_until == T0 + timedelta(seconds=30 + HOLD)
     if to != MAN_TURBO:
         d.target, d.urgent = T, True  # a PM2.5 alert still overrides
         assert d.report(60).kind == "send"
@@ -964,11 +969,23 @@ def test_the_ceiling_notes_once_per_episode_not_on_a_rolling_window():  # review
     assert all(a.reason == "ceiling" for s, a in acts if T0 + timedelta(seconds=s) < until)
 
 
-def test_a_night_hold_started_near_7_lasts_at_least_30_minutes():  # review should-fix
+def test_a_night_hold_lasts_at_least_30_minutes_even_if_the_room_gets_light_at_once():  # review should-fix
     d = settled(MAN_MED, M, REQ_MED)
-    d.night_until = T0 + timedelta(minutes=10)  # 06:50: the night ends in 10 min
+    d.night = True
     d.report(0, MAN_LOW)
-    assert d.report(30).kind == "hold_started" and d.st.hold_until == T0 + timedelta(seconds=30 + HOLD)
+    assert d.report(30).kind == "hold_started"
+    d.night = False  # the light comes on 10 min later
+    assert d.report(600).reason == "hold" and d.report(30 + HOLD - 30).reason == "hold"
+    assert d.report(30 + HOLD).reason != "hold"
+
+
+def test_an_alert_still_overrides_a_night_hold():
+    d = settled(MAN_MED, M, REQ_MED)
+    d.night = True
+    d.report(0, MAN_LOW)
+    d.report(30)
+    d.target, d.urgent = T, True
+    assert d.report(60).kind == "send"
 
 
 @pytest.mark.parametrize("to, down", [
@@ -979,3 +996,73 @@ def test_choosing_auto_is_never_a_turn_down(to, down):
     from custom_components.air_control.executor import turned_down
 
     assert turned_down(to, M) is down
+
+
+# ---------- beta.8 (owner, 2026-12-08): a dark bedroom at night is quiet: only PM2.5 rules and alerts send ----------
+@pytest.mark.parametrize("why, sends", [
+    ("voc_burst", False), ("voc_vent", False), ("sensor_offline", False),  # not PM2.5 rules: nothing (the light wakes people)
+    ("raise", True), ("night_cap", True), ("step_down", True),  # PM2.5 rules still send
+])
+def test_a_dark_bedroom_sends_only_for_pm25_rules(why, sends):
+    d = settled(AUTO_SLEEP, A if why == "step_down" else M)
+    if why == "step_down":
+        d = settled(MAN_MED, A, REQ_MED)
+    d.night, d.why = True, why
+    a = d.tick(0)
+    assert (a.kind == "send") is sends and (sends or a.reason == "quiet")
+
+
+@pytest.mark.parametrize("why", ["voc_clear", "voc_vent", "sensor_offline"])
+def test_back_to_auto_in_a_dark_bedroom_goes_out_and_is_retried_once(why):  # review of beta.8 M2
+    d = settled(MAN_MED, A, REQ_MED)  # Medium for a VOC burst; it ended (or the PM2.5 sensor went offline) in the dark
+    d.night, d.why = True, why
+    a = d.tick(0)
+    assert (a.kind, a.payload) == ("send", REQ_AUTO)  # the command that quiets it
+    reasons = [d.report(s).reason for s in range(30, 900, 30)]  # it doesn't take: one resend, then nothing more
+    assert "quiet" in reasons and [p for _, p in d.sends()] == [REQ_AUTO, REQ_AUTO]
+
+
+def test_the_quieting_tries_start_again_once_auto_took():
+    d = settled(MAN_MED, A, REQ_MED)
+    d.night, d.why = True, "voc_clear"
+    d.tick(0)
+    d.report(30, AUTO_SLEEP)
+    assert d.st.quiet_tries == 0
+
+
+def test_an_alert_still_sends_in_a_dark_bedroom():
+    d = settled(AUTO_SLEEP, T)
+    d.night, d.why, d.urgent = True, "alert", True
+    assert d.tick(0).payload == REQ_TURBO
+
+
+def test_a_dark_bedroom_gets_no_stand_in_auto_no_probe_no_silent_resends():
+    d = settled(AUTO_LOW, T)  # a PM2.5 raise the purifier won't hold
+    d.why = "raise"
+    for s in range(0, 300, 30):
+        d.report(s)
+    assert len(d.sends()) == 5  # the first and 4 resends (by day)
+    d.night = True  # the room goes dark: the budget stops Turbo, but no stand-in Auto in the dark
+    a = d.report(300)
+    assert a.kind == "budget_hit" and not d.st.released and len(d.sends()) == 5
+    s2 = sent(AUTO_SLEEP, M)
+    s2.why, s2.miss, s2.night = "raise", "no_report", True  # a silent purifier in a dark bedroom: no quick resend
+    assert all(s2.report(s).kind == "none" for s in range(30, 900, 30))
+
+
+def test_a_night_hold_runs_as_long_as_the_night_then_ends():  # review of beta.8 M1: no 12-hour cap while still night
+    d = settled(MAN_MED, M, REQ_MED)
+    d.night = True
+    d.report(0, MAN_LOW)
+    assert d.report(30).kind == "hold_started"
+    assert d.report(14 * 3600).reason == "hold"  # 14 h later, still the night (e.g. 19:00 -> 09:00)
+    d.night = False
+    assert d.report(14 * 3600 + 30).reason != "hold"
+
+
+def test_the_turn_down_hold_continues_while_a_lamp_is_on_at_night():  # the executor follows the night it is given
+    d = settled(MAN_MED, M, REQ_MED)
+    d.night = True
+    d.report(0, MAN_LOW)
+    d.report(30)
+    assert all(d.report(s).reason == "hold" for s in range(3600, 3600 + 600, 60))  # a lamp: still night (floors)

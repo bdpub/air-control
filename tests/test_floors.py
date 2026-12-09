@@ -4,6 +4,7 @@ integration uses (update_history -> baseline), then decide()."""
 
 from __future__ import annotations
 
+import pytest
 from dataclasses import replace
 from datetime import timedelta
 
@@ -224,3 +225,117 @@ def test_voc_burst_starts_in_daylight_by_default():  # owner 2026-12-07 (issue #
     run = replay([{"voc": v, "brightness": LIT} for v in vocs], history=warm_history(212))
     assert first(run, "voc_burst") is not None and run[3][1] == M  # lit room, default settings: Medium
     assert first(run, "voc_clear") is not None
+
+
+# ---------- 0.10.0-beta.8 (owner, 2026-12-08): a bedroom's night is when the room is dark, by its light sensor ----------
+def test_a_dark_bedroom_at_20_55_gets_no_voc_burst():  # the evening shower
+    start = at(20, 50)
+    mins = [{"voc": 300, "brightness": DARK}] * 30
+    run = replay(mins, start=start, room={"is_bedroom": True}, history=warm_history(80, start=start))
+    assert first(run, "voc_burst") is None and all(s == A for _, s, _, _ in run)
+    lit = replay([{"voc": 300, "brightness": LIT}] * 10, start=start, room={"is_bedroom": True}, history=warm_history(80, start=start))
+    assert first(lit, "voc_burst") is not None  # the same burst with the lights on: Medium
+
+
+def test_the_night_ends_when_the_room_is_light_again():  # morning light (after 05:00)
+    start = at(5, 30)
+    mins = [{"voc": 300, "brightness": DARK}] * 5 + [{"voc": 300, "brightness": LIT}] * 10
+    run = replay(mins, start=start, room={"is_bedroom": True}, history=warm_history(80, start=start))
+    on = first(run, "voc_burst")
+    assert on is not None and on >= 5 + 3  # after the light has held for DARK_NIGHT_HOLD_S (3 min)
+
+
+def test_a_burst_running_when_the_room_goes_dark_ends():
+    start = at(19)
+    mins = [{"voc": 300, "brightness": LIT}] * 5 + [{"voc": 300, "brightness": DARK}] * 10
+    run = replay(mins, start=start, room={"is_bedroom": True}, history=warm_history(80, start=start))
+    assert first(run, "voc_burst") is not None and first(run, "voc_clear") is not None
+    assert first(run, "voc_clear") >= 5 + 3
+
+
+def test_without_a_light_reading_the_clock_decides():
+    day = replay([{"voc": 300}] * 6, start=at(20, 55), room={"is_bedroom": True}, history=warm_history(80, start=at(20, 55)))
+    assert first(day, "voc_burst") is not None  # 20:55 by the clock is day
+    night = replay([{"voc": 300}] * 6, start=at(23), room={"is_bedroom": True}, history=warm_history(80, start=at(23)))
+    assert first(night, "voc_burst") is None
+
+
+def test_a_flickering_light_doesnt_flip_the_night():
+    start = at(21)
+    # dark long enough to be night, then the lamp on for 2 min, off, on for 1 min, off: still night
+    seq = [DARK] * 4 + [LIT] * 2 + [DARK] + [LIT] + [DARK] * 5
+    mins = [{"voc": 300, "brightness": b} for b in seq]
+    run = replay(mins, start=start, room={"is_bedroom": True}, history=warm_history(80, start=start))
+    assert first(run, "voc_burst") is None and all(st.dark_night for _, _, _, st in run[3:])
+
+
+# ---------- review of beta.8: a bedroom's night = dark AND 19:00-09:00; no new burst just after lights-out ----------
+@pytest.mark.parametrize("hour, minute, brightness, night", [
+    (14, 0, DARK, False),  # dark at 14:00: day
+    (20, 55, DARK, True),  # dark at 20:55: night
+    (21, 0, LIT, False),  # light at 21:00: day
+    (8, 30, DARK, True), (9, 30, DARK, False),  # the morning: night until 09:00 at the latest
+    (21, 0, None, False), (22, 30, None, True),  # no reading: the clock's 22:00-07:00
+])
+def test_a_bedrooms_night_is_dark_in_the_evening_and_night_hours(hour, minute, brightness, night):
+    from custom_components.air_control.floors import bedroom_night, update_dark_night
+    from custom_components.air_control.rules import is_night
+
+    now = at(hour, minute)
+    st = update_dark_night(Snapshot(now=now, room=RoomObs(pm25=3, is_bedroom=True, brightness=brightness)), RoomState())
+    assert bedroom_night(True, st, is_night(now), now) is night
+
+
+def test_a_dark_bedroom_at_14_00_bursts_like_any_room():
+    run = replay([{"voc": 300, "brightness": DARK}] * 6, start=at(14), room={"is_bedroom": True}, history=warm_history(80, start=at(14)))
+    assert first(run, "voc_burst") is not None
+
+
+def test_no_burst_starts_in_the_minutes_after_lights_out():  # review of beta.8 should-fix
+    start = at(20, 55)
+    mins = [{"voc": 300, "brightness": LIT}] * 1 + [{"voc": 300, "brightness": DARK}] * 6
+    # lit at 20:55 (a rise building), dark from 20:56: night counts from 20:59, but no burst may start meanwhile
+    run = replay(mins, start=start, room={"is_bedroom": True}, history=warm_history(80, start=start))
+    assert first(run, "voc_burst") is None and all(s == A for _, s, _, _ in run)
+
+
+# ---------- owner, 2026-12-08: once a bedroom's night has started, only morning light (after 05:00) ends it ----------
+def _night_over(seq, start):
+    from custom_components.air_control.floors import bedroom_night, update_dark_night
+    from custom_components.air_control.rules import is_night
+
+    st, out = RoomState(), []
+    for i, b in enumerate(seq):
+        now = start + timedelta(minutes=i)
+        st = update_dark_night(Snapshot(now=now, room=RoomObs(pm25=3, is_bedroom=True, brightness=b)), st)
+        out.append(bedroom_night(True, st, is_night(now), now))
+    return out
+
+
+def test_a_lamp_at_23_00_doesnt_end_the_night():
+    nights = _night_over([DARK] * 5 + [LIT] * 10 + [DARK] * 5, at(22, 55))  # the lamp 23:00-23:10
+    assert all(nights)
+
+
+def test_light_at_05_30_ends_the_night_but_not_at_04_30():
+    early = _night_over([DARK] * 5 + [LIT] * 15, at(4, 25))  # light from 04:30
+    assert all(early)
+    morning = _night_over([DARK] * 5 + [LIT] * 10, at(5, 25))  # light from 05:30: day after the 3-min debounce
+    assert all(morning[:8]) and not any(morning[9:])
+
+
+def test_09_00_ends_the_night_in_a_dark_room():
+    nights = _night_over([DARK] * 20, at(8, 50))
+    assert all(nights[:10]) and not any(nights[10:])
+
+
+def test_a_lamp_before_the_night_still_lets_it_start_when_the_room_goes_dark():
+    nights = _night_over([LIT] * 35 + [DARK] * 10, at(20, 55))  # lit at 20:55, dark from 21:30
+    assert not any(nights[:35]) and all(nights[38:])
+
+
+def test_no_voc_burst_while_a_lamp_is_on_at_night():
+    start = at(22, 50)
+    mins = [{"voc": 300, "brightness": DARK}] * 10 + [{"voc": 300, "brightness": LIT}] * 15
+    run = replay(mins, start=start, room={"is_bedroom": True}, history=warm_history(80, start=start))
+    assert first(run, "voc_burst") is None

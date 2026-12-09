@@ -26,7 +26,7 @@ from dataclasses import replace
 from datetime import datetime, time
 
 from .levels import DEFAULT, Config, Level
-from .floors import FLOORS, FloorConfig, co2_advice, voc_burst
+from .floors import FLOORS, FloorConfig, bedroom_night, co2_advice, dark_lately, update_dark_night, voc_burst
 from .model import Decision, Reason, RoomState, Snapshot, Speed
 
 _ENTRY = {Speed.MEDIUM: "medium", Speed.HIGH: "high", Speed.TURBO: "turbo"}
@@ -131,7 +131,11 @@ def _decide(snap: Snapshot, state: RoomState, cfg: Config, fl: FloorConfig) -> t
     # 2-4. the target
     target = Speed.TURBO if snap.alert_active else _cap(band(pm, cfg), snap, cfg)
     # 3b. floor: a VOC burst asks for at least Medium (never more)
-    state, voc_end = voc_burst(snap, state, is_night(now, cfg), fl)
+    # bedrooms: night is when the room is dark (owner, 2026-12-08), the clock's night only without a light reading;
+    # the PM2.5 night cap and outdoor gate keep the clock's night
+    state = update_dark_night(snap, state, fl)
+    night_b = bedroom_night(room.is_bedroom, state, is_night(now, cfg), now, fl)
+    state, voc_end = voc_burst(snap, state, night_b, fl, no_start=dark_lately(room.is_bedroom, state, now, fl))
     state = co2_advice(snap, state, fl)
     if voc_end:
         state = replace(state, floor_end=voc_end)

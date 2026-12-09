@@ -112,6 +112,18 @@ PROBE_S = 3600.0
 # A ceiling on all of Air control's commands to one purifier in an hour (design §3); alerts are exempt (owner,
 # 2026-12-06: a stop never blocks an alert). Reaching it stops the room's sends for the rest of the hour, with one note.
 MAX_COMMANDS_PER_HOUR = 20
+# A person's turn-down in a bedroom at night holds until the night ends (the room is light again, 09:00 at the latest;
+# 07:00 without a light reading; owner, 2026-12-07/08), at least hold_s. The night always ends by 09:00, so this is only
+# a backstop (review of beta.8 M1: never end a hold while the night still holds).
+NIGHT_HOLD_MAX_S = 24 * 3600.0
+# A dark bedroom at night is quiet (owner, 2026-12-08: every command lights the Winix display and wakes people): only
+# the PM2.5 rules (these reasons) and alerts may send there. No VOC Medium, no stand-in Auto, no PlasmaWave-only send,
+# no probe or silent-purifier resend. Back to Auto when the rules ask for it (a VOC burst ending: voc_clear or
+# voc_vent; the PM2.5 sensor offline) is let through: it quiets the purifier, so Medium never stays on all night; it is
+# retried once if it doesn't take (QUIET_AUTO_TRIES in all; review of beta.8 M2).
+PM25_REASONS = ("raise", "step_down", "night_cap", "alert")
+QUIET_AUTO_REASONS = ("voc_clear", "voc_vent", "sensor_offline")
+QUIET_AUTO_TRIES = 2
 RELEASE_TRIES = 3  # failed calls of the Auto release before it, too, waits for the budget to free (review M2)
 
 
@@ -195,6 +207,9 @@ class ExecState:
     silent: bool = False  # stopped: the purifier can't be reached; nothing is sent until it reports again
     sends_hour: tuple[datetime, ...] = ()  # our commands in the last hour (MAX_COMMANDS_PER_HOUR)
     ceiling_until: datetime | None = None  # the hourly ceiling was reached: no sends but alerts until then
+    night_hold: bool = False  # the hold is a bedroom's night turn-down: it ends when the night ends (after hold_min)
+    quiet_tries: int = 0  # back-to-Auto commands sent in a quiet bedroom for the current request (QUIET_AUTO_TRIES)
+    hold_min: datetime | None = None  # ... but not before this (hold_s after it started)
 
 
 @dataclass(frozen=True)
@@ -492,16 +507,20 @@ def step(
     defer: bool = False,
     busy: bool = False,
     cid: str | None = None,
-    night_until: datetime | None = None,
+    night: bool = False,
+    target_why: str = "",
 ) -> tuple[ExecState, Action]:
-    """One executor step. `cid`: the context id a send made at this step will carry (when not deferred; the
+    """One executor step. `target_why`: the rules' reason for the target (a PM2.5 rule, a VOC code, ...): in a dark
+    bedroom at night only PM2.5 rules and alerts send (`quiet`). `night`: a bedroom's night now (dark by its light sensor, or the clock's night without a
+    reading; the coordinator's). `cid`: the context id a send made at this step will carry (when not deferred; the
     coordinator passes it to `mark_sent`). `defer`: a send is returned but not recorded in the state; the caller records it with
     `mark_sent` once it has re-checked the mode, right before the call (active rooms). `busy`: a send is in flight for
     this room: reports are still taken in, but nothing new is sent ("sending") until it is done.
     Reasons: Reasons: off | fallback (the mode) · unavailable · baseline (waiting for reports) ·
     checking (a change that isn't ours, waiting for the next report) · hold · satisfied · waiting (one unsatisfied
     report) · spacing · fork_busy (the fork is still on our command, FORK_BUSY_MAX_S at most) · verdict_wait (no word
-    from the fork and no change: VERDICT_WINDOW_S) · fork_required (an older fork: no sends) · silent (the purifier
+    from the fork and no change: VERDICT_WINDOW_S) · fork_required (an older fork: no sends) · quiet (a dark bedroom at
+    night: only PM2.5 rules and alerts send) · silent (the purifier
     can't be reached: no sends until it reports; `note` "silent" once) · ceiling (MAX_COMMANDS_PER_HOUR; alerts exempt;
     `note` "ceiling" once) · budget ·
     would_repeat (shadow: the same would-send again, not recorded) · legacy (shadow: the
@@ -511,7 +530,7 @@ def step(
     budget stopped; the first carries that speed's request in `refused`); hold_started: person; budget_hit: budget (Auto or PlasmaWave off
     refused, as payload and `refused`); sending (busy). `legacy`: the legacy automation's cmd rows (shadow only)."""
     new = fan.available and fan.reported_at is not None and fan.reported_at != st.last_reported and mode not in (OFF, FALLBACK)
-    st, act = _step(st, target, urgent, fan, mode, now, cfg, legacy, (defer, busy, cid, fan.fork_ok, urgent), night_until)
+    st, act = _step(st, target, urgent, fan, mode, now, cfg, legacy, (defer, busy, cid, fan.fork_ok, urgent, night, target_why), night)
     return st, replace(act, report=new)
 
 
@@ -524,8 +543,8 @@ def _step(
     now: datetime,
     cfg: ExecConfig,
     legacy: tuple[LegacyCmd, ...],
-    how: tuple[bool, bool, str | None, bool, bool],
-    night_until: datetime | None = None,
+    how: tuple[bool, bool, str | None, bool, bool, bool, str],
+    night: bool = False,
 ) -> tuple[ExecState, Action]:
     if mode != st.mode:  # entering active, leaving fallback, ...: a baseline from a clean state
         st = ExecState(mode=mode, last_reported=st.last_reported)
@@ -534,9 +553,10 @@ def _step(
     if not fan.available:  # nothing sent, nothing judged; the first report after it returns is a baseline
         return _forget_reports(st), Action("none", "unavailable")
 
-    hold_ended = st.hold_until is not None and now >= st.hold_until
-    if hold_ended:
-        st = replace(st, hold_until=None)
+    night_over = st.night_hold and not night and st.hold_min is not None and now >= st.hold_min
+    hold_ended = st.hold_until is not None and (now >= st.hold_until or night_over)
+    if hold_ended or st.hold_until is None:
+        st = replace(st, hold_until=None, night_hold=False, hold_min=None)
     if st.budget_until is not None and now >= st.budget_until:
         st = replace(st, budget_key="", budget_until=None, released=False, release_tries=0)
     window = timedelta(seconds=cfg.budget_window_s)
@@ -556,14 +576,19 @@ def _step(
             person = True
             st = replace(st, person_at=now)
             if not urgent:
-                # a bedroom's turn-down at night holds until the night ends (owner, 2026-12-07); otherwise 30 min
+                # a bedroom's turn-down at night holds until the night ends (the room is light again; owner,
+                # 2026-12-07/08), at least hold_s; otherwise hold_s
                 lower = st.prev is not None and turned_down(st.prev, target)
-                until = now + timedelta(seconds=cfg.hold_s)
-                if night_until is not None and lower:
-                    until = max(until, night_until)  # until 07:00, but never less than 30 min
-                st = replace(st, hold_until=until, pending=False)
+                short = now + timedelta(seconds=cfg.hold_s)
+                at_night = night and lower
+                until = now + timedelta(seconds=NIGHT_HOLD_MAX_S) if at_night else short
+                st = replace(st, hold_until=until, pending=False, night_hold=at_night, hold_min=short if at_night else None)
                 return st, Action("hold_started", "person", until=until, person=True)
     st, act = _act(st, target, urgent, now, cfg, mode, person, hold_ended, how)
+    if not night:
+        st = replace(st, quiet_tries=0)
+    elif act.kind == "send" and act.payload and not urgent and _quiet_auto(act.payload, act.reason, how[6]):
+        st = replace(st, quiet_tries=st.quiet_tries + 1)  # a quieting Auto in a dark bedroom: QUIET_AUTO_TRIES in all
     return st, replace(act, legacy=was_legacy, not_applied=not_applied)
 
 
@@ -576,7 +601,7 @@ def _act(
     mode: str,
     person: bool,
     hold_ended: bool,
-    how: tuple[bool, bool, str | None, bool, bool],
+    how: tuple[bool, bool, str | None, bool, bool, bool, str],
 ) -> tuple[ExecState, Action]:
     if st.cand is not None:
         return st, Action("none", "checking", person=person)
@@ -595,7 +620,7 @@ def _act(
             return _send(st, {"plasmawave": False}, lambda r: bool(r.on and r.plasmawave), now, cfg, "plasmawave", person, mode, how)
         return st, Action("none", "hold", person=person)
     if satisfied(target, cur):
-        return replace(st, unmet=False), Action("none", "satisfied", person=person)
+        return replace(st, unmet=False, quiet_tries=0), Action("none", "satisfied", person=person)
     req = request_for(target, cur)
     if st.released and st.budget_key == _key(req):
         # the speed the budget stopped (owner, review M1): Winix's Auto stands in for it until the budget frees;
@@ -617,9 +642,9 @@ def _send(
     why: str,
     person: bool,
     mode: str,
-    how: tuple[bool, bool, str | None, bool, bool],
+    how: tuple[bool, bool, str | None, bool, bool, bool, str],
 ) -> tuple[ExecState, Action]:
-    defer, busy, cid, fork_ok, urgent = how
+    defer, busy, cid, fork_ok, urgent, quiet, target_why = how
     # not applied: one fresh report of our mode at another speed is enough (it is still the latest report)
     na = st.not_applied and bool(st.recent) and unsatisfied(st.recent[-1])
     if not na and (len(st.recent) < 2 or not all(unsatisfied(r) for r in st.recent)):
@@ -655,6 +680,12 @@ def _send(
         if st.unmet:
             return st, Action("none", "would_repeat", person=person)
         resend = False  # met since: a new would-send, not a resend (shadow leaves the budget unused)
+    if mode == ACTIVE and quiet and not urgent:  # a dark bedroom at night: only PM2.5 rules, alerts, and quieting Auto
+        if _quiet_auto(req, why, target_why):
+            if st.quiet_tries >= QUIET_AUTO_TRIES:  # counted when sent (_step)
+                return st, Action("none", "quiet", person=person)
+        elif not _quiet_ok(st, req, why, target_why, resend, through):
+            return st, Action("none", "quiet", person=person)
     if resend and "mode" in req and not na and not st.failed and mode == ACTIVE:
         if fork_busy(st, now):  # the fork is still verifying (or resending) our command: its verdict comes first
             return st, Action("none", "fork_busy", person=person)
@@ -687,7 +718,7 @@ def _send(
             if st.released and why == "budget":  # Auto itself won't hold either: stop releasing until the budget frees
                 return replace(st, release_tries=RELEASE_TRIES), Action("none", "budget", person=person)
             until = min(same) + timedelta(seconds=cfg.budget_window_s)
-            if "airflow" in req:
+            if "airflow" in req and not (quiet and not urgent):  # a dark bedroom gets no stand-in Auto (quiet)
                 # a speed the purifier won't hold (owner, 2026-12-06): Winix's Auto instead (PlasmaWave off); only this
                 # request is stopped (review M1), and the release is retried if its call fails (M2)
                 release = request_for(Speed.AUTO, st.recent[-1])
@@ -709,6 +740,19 @@ def _sent(
         return st, act
     st = mark_sent(st, req, now, shadow=mode == SHADOW, urgent=urgent, cid=cid)
     return (st if mode == SHADOW else send_done(st, req, True, now)), act
+
+
+def _quiet_auto(req: dict[str, Any], why: str, target_why: str) -> bool:
+    """Back to Auto because the rules ask for it (QUIET_AUTO_REASONS): it quiets the purifier."""
+    return req.get("mode") == AUTO and why != "budget" and target_why in QUIET_AUTO_REASONS
+
+
+def _quiet_ok(st: ExecState, req: dict[str, Any], why: str, target_why: str, resend: bool, through: str) -> bool:
+    """What else may send in a dark bedroom at night: the PM2.5 rules (PM25_REASONS), not probes, silent resends,
+    the stand-in Auto or PlasmaWave alone."""
+    if through == "probe" or why in ("budget", "plasmawave") or (resend and st.own == "no_report"):
+        return False
+    return target_why in PM25_REASONS
 
 
 def _resend(st: ExecState, key: str) -> bool:
@@ -831,6 +875,9 @@ def to_dict(st: ExecState) -> dict[str, Any]:
         "silent": st.silent,
         "sends_hour": [_t(t) for t in st.sends_hour],
         "ceiling_until": _t(st.ceiling_until),
+        "night_hold": st.night_hold,
+        "quiet_tries": st.quiet_tries,
+        "hold_min": _t(st.hold_min),
         "own": st.own,
         "fork_none": st.fork_none,
     }
@@ -870,6 +917,9 @@ def from_dict(d: dict[str, Any]) -> ExecState:
         silent=bool(d.get("silent", False)),
         sends_hour=tuple(datetime.fromisoformat(t) for t in d.get("sends_hour", [])),
         ceiling_until=_p(d.get("ceiling_until")),
+        night_hold=bool(d.get("night_hold", False)),
+        quiet_tries=int(d.get("quiet_tries", 0) or 0),
+        hold_min=_p(d.get("hold_min")),
         own=d.get("own", "") or "",
         fork_none=bool(d.get("fork_none", False)),
     )

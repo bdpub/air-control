@@ -50,7 +50,7 @@ from .changes import (
     state_from_dict,
     state_to_dict, step as change_step, unit_of as change_unit,
 )
-from .floors import baseline as voc_baseline, update_history
+from .floors import baseline as voc_baseline, bedroom_night, update_history
 from .entries import (
     REQ, SPEED_NAME, alert_plan_entry, at_ms, cmd_entry, obs_down_entry, obs_entry, plan_entry, start_entry,
 )
@@ -738,7 +738,7 @@ class AirControl:
             room.legacy = [c for c in room.legacy if abs(now - c.at) <= LEGACY_KEEP]
             room.exec, act = exec_step(
                 room.exec, room.state.speed, urgent, fan, mode, now, legacy=tuple(room.legacy), defer=sends, busy=room.sending,
-                night_until=self._night_until(room, now),
+                night=self._bedroom_night(room, now), target_why=room.reason.code if room.reason else "",
             )
             ctx: Context | None = None
             if sends and act.kind == "send" and act.payload is not None:
@@ -911,12 +911,10 @@ class AirControl:
             return True, None
         return False, str(r.get("error") or "not_ok")
 
-    def _night_until(self, room: Room, now: datetime) -> datetime | None:
-        """A bedroom during the night window: when it ends (a person's turn-down holds until then)."""
-        if not room.conf.bedroom or not is_night(now, self.cfg):
-            return None
-        end = now.replace(hour=self.cfg.night[1].hour, minute=self.cfg.night[1].minute, second=0, microsecond=0)
-        return end if end > now else end + timedelta(days=1)
+    def _bedroom_night(self, room: Room, now: datetime) -> bool:
+        """A bedroom's night now: dark by its purifier's light sensor (the rules keep it, held against flicker), or the
+        clock's night (22:00-07:00) without a reading. A person's turn-down holds until it ends."""
+        return bedroom_night(room.conf.bedroom, room.state, is_night(now, self.cfg), now)
 
     async def _notify_note(self, room: Room, note: str, urgent: bool, until: datetime | None) -> None:
         """One note (Configure → Notifications), passive; time-sensitive while an alert is on. silent: the purifier

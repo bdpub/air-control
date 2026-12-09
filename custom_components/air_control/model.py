@@ -74,6 +74,10 @@ class RoomState:
     # "no effect" (rules.py): PM2.5 when we raised into High (armed), and whether High proved to have no effect
     high_from_pm: float | None = None
     no_effect: bool = False
+    # a bedroom's night, as its purifier's light sensor sees it (floors.update_dark_night): None without a reading
+    dark_night: bool | None = None
+    dark_flip_since: datetime | None = None  # the reading has disagreed with dark_night since (DARK_NIGHT_HOLD_S)
+    dark_seen_at: datetime | None = None  # the last dark reading (no new burst for DARK_NIGHT_HOLD_S after it)
 
     def at(self, speed: Speed, now: datetime, commanded: bool = True, why: str = "") -> RoomState:
         return replace(

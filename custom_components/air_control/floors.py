@@ -17,7 +17,7 @@ VOC index restarts at 100 and re-learns, so a gap clears the history and suppres
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from statistics import median
 
 from .model import RoomState, Snapshot
@@ -46,6 +46,16 @@ class FloorConfig:
     warmup_s: float = 45 * 60
     # rooms set to dark only: a burst starts only when the purifier's light sensor reads dark (lit ~25-30, dark 1-3)
     dark_max: float = 10
+    # a bedroom's night starts when its purifier's light sensor has read dark this long, and ends when it has read
+    # light this long (owner, 2026-12-08: night is when the room is dark, the way Winix measures it; a lamp switched
+    # on and off, or a passing shadow, doesn't flip it). Without a reading: the clock's night (22:00-07:00).
+    dark_night_hold_s: float = 3 * 60
+    # ... and only in the evening and night hours (owner, 2026-12-08, from 48 h of readings: one bedroom reads dark from
+    # ~17:00, another ~18 h a day): a dark room at 14:00 is not night. Without a reading: the clock's 22:00-07:00
+    dark_hours: tuple[time, time] = (time(19, 0), time(9, 0))
+    # once a bedroom's night has started it ends only with morning light (owner, 2026-12-08): the room reading light
+    # (debounced) from this time on, or the end of dark_hours; a lamp at 23:00 or 04:30 doesn't end it
+    morning_from: time = time(5, 0)
     # V6
     co2_high: float = 1000  # Health Canada residential 24 h guideline; UBA: below 1000 harmless
     co2_for_s: float = 10 * 60
@@ -82,6 +92,50 @@ def _night_bedroom(snap: Snapshot, night: bool) -> bool:
     return snap.room.is_bedroom and night
 
 
+def update_dark_night(snap: Snapshot, st: RoomState, cfg: FloorConfig = FLOORS) -> RoomState:
+    """A bedroom's night by its light sensor (dark_max), held DARK_NIGHT_HOLD_S each way; None without a reading
+    (then the clock decides, see bedroom_night). The first reading counts at once."""
+    r = snap.room
+    if not r.is_bedroom or r.brightness is None:
+        return replace(st, dark_night=None, dark_flip_since=None)
+    dark = r.brightness <= cfg.dark_max
+    if dark:
+        st = replace(st, dark_seen_at=snap.now)
+    if st.dark_night and not dark and not in_hours(snap.now, (cfg.morning_from, cfg.dark_hours[0])):
+        return replace(st, dark_flip_since=None)  # the night has started: only morning light ends it, not a lamp
+    if st.dark_night is None or dark == st.dark_night:
+        return replace(st, dark_night=dark, dark_flip_since=None)
+    since = st.dark_flip_since or snap.now
+    if (snap.now - since).total_seconds() >= cfg.dark_night_hold_s:
+        return replace(st, dark_night=dark, dark_flip_since=None)
+    return replace(st, dark_flip_since=since)
+
+
+def in_hours(now: datetime, hours: tuple[time, time]) -> bool:
+    start, end = hours
+    t = now.timetz().replace(tzinfo=None)
+    return (t >= start or t < end) if start > end else (start <= t < end)
+
+
+def bedroom_night(is_bedroom: bool, st: RoomState, clock_night: bool, now: datetime, cfg: FloorConfig = FLOORS) -> bool:
+    """Night in a bedroom: dark by its light sensor during the evening and night hours (19:00-09:00), or the clock's
+    night (22:00-07:00) without a reading."""
+    if not is_bedroom:
+        return False
+    if st.dark_night is None:
+        return clock_night
+    return st.dark_night and in_hours(now, cfg.dark_hours)
+
+
+def dark_lately(is_bedroom: bool, st: RoomState, now: datetime, cfg: FloorConfig = FLOORS) -> bool:
+    """During the evening and night hours, the light sensor read dark at some point in the last dark_night_hold_s:
+    no new VOC burst (review of beta.8: the debounce would let one start just after lights-out)."""
+    return (
+        is_bedroom and st.dark_seen_at is not None and in_hours(now, cfg.dark_hours)
+        and (now - st.dark_seen_at).total_seconds() < cfg.dark_night_hold_s
+    )
+
+
 def _advice_vent(snap: Snapshot, cfg: FloorConfig) -> str:
     if snap.room.pm25 is not None and snap.room.pm25 >= cfg.pm_cooking:
         return "range_hood"
@@ -89,7 +143,9 @@ def _advice_vent(snap: Snapshot, cfg: FloorConfig) -> str:
     return "air_room" if out is None or out < cfg.outdoor_clean else "keep_closed"
 
 
-def voc_burst(snap: Snapshot, st: RoomState, night: bool, cfg: FloorConfig = FLOORS) -> tuple[RoomState, str]:
+def voc_burst(
+    snap: Snapshot, st: RoomState, night: bool, cfg: FloorConfig = FLOORS, no_start: bool = False
+) -> tuple[RoomState, str]:
     """Update the burst state. Returns (state, ended) where ended is "", "voc_clear" or "voc_vent"."""
     r, now = snap.room, snap.now
     if not r.voc_rule:
@@ -97,7 +153,7 @@ def voc_burst(snap: Snapshot, st: RoomState, night: bool, cfg: FloorConfig = FLO
     if r.voc is None or r.voc_warming:  # V0: no reading, or the monitor is re-learning after a restart
         return replace(st, voc_on=False, voc_above_since=None), ("voc_clear" if st.voc_on else "")
     v = r.voc
-    if _night_bedroom(snap, night):  # no VOC bursts in bedrooms at night; one running at 22:00 ends
+    if _night_bedroom(snap, night):  # no VOC bursts in bedrooms at night; one running when the night begins ends
         return replace(st, voc_on=False, voc_above_since=None), ("voc_clear" if st.voc_on else "")
     if st.voc_on:
         b0 = st.voc_b0 if st.voc_b0 is not None else 100.0
@@ -112,6 +168,8 @@ def voc_burst(snap: Snapshot, st: RoomState, night: bool, cfg: FloorConfig = FLO
         return st, ""
     if r.voc_dark_only and not (r.brightness is not None and r.brightness <= cfg.dark_max):
         return replace(st, voc_above_since=None), ""  # dark-only room in daylight: Winix's own Auto is in charge
+    if no_start:  # a bedroom that read dark in the last minutes of the evening hours: no new burst
+        return replace(st, voc_above_since=None), ""
     b = r.voc_base
     if b is None or v < cfg.enter or v - b < cfg.rise:  # V2 not met
         return replace(st, voc_above_since=None), ""
